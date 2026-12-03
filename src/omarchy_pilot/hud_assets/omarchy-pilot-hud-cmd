@@ -1,0 +1,69 @@
+#!/usr/bin/env sh
+# Fast command helper for the Omarchy Pilot bar menu, overlay, and hotkeys.
+# Usage: omarchy-pilot-hud-cmd prev | next | clear | toggle | open | close | collapse
+#        omarchy-pilot-hud-cmd pause | resume | toggle-pause | paused
+#
+# pause / resume is the human-takeover switch: while paused, the pilot worker on this
+# machine refuses every screenshot and every click, whoever is asking. Only this command
+# (bar menu Resume button, right-click bar widget, or Super+Shift+Escape) resumes;
+# controllers have no way to un-pause.
+set -eu
+ACTION="${1:-toggle}"
+STATE_DIR="$HOME/.local/state/omarchy-pilot-hud"
+mkdir -p "$STATE_DIR"
+TS="$(date +%s%N 2>/dev/null || date +%s)"
+CTL="$STATE_DIR/control.json"
+PLUGIN_ID="k4c.omarchy-pilot"
+
+is_paused() { grep -q '"paused": *true' "$CTL" 2>/dev/null; }
+
+case "$ACTION" in
+  paused)
+    if is_paused; then echo paused; else echo running; fi
+    exit 0 ;;
+  toggle-pause)
+    if is_paused; then ACTION=resume; else ACTION=pause; fi ;;
+esac
+
+case "$ACTION" in
+  pause|resume)
+    P=false; [ "$ACTION" = pause ] && P=true
+    printf '{"paused": %s, "by": "human", "ts": "%s"}\n' "$P" "$TS" > "$CTL.tmp"
+    mv "$CTL.tmp" "$CTL"
+    exit 0 ;;
+esac
+
+# Prefer instant IPC to the native Omarchy top-bar widget when available.
+if command -v omarchy-shell >/dev/null 2>&1; then
+  [ -d /usr/share/omarchy ] && export OMARCHY_PATH="${OMARCHY_PATH:-/usr/share/omarchy}"
+  case "$ACTION" in
+    prev|next|toggle|open|close)
+      if omarchy-shell "$PLUGIN_ID" "$ACTION" >/dev/null 2>&1; then
+        exit 0
+      fi ;;
+    collapse)
+      omarchy-shell "$PLUGIN_ID" close >/dev/null 2>&1 || true ;;
+  esac
+fi
+
+if [ "$ACTION" = "clear" ] && [ -f "$STATE_DIR/state.json" ]; then
+  python3 -c '
+import json, os, sys
+p = sys.argv[1]
+try:
+    d = json.load(open(p, "r", encoding="utf-8"))
+except Exception:
+    d = {}
+d["overlays"] = []
+d["spotlight"] = False
+d["expires_at_ms"] = 0
+tmp = p + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(d, f, indent=2)
+os.replace(tmp, p)
+' "$STATE_DIR/state.json"
+fi
+
+TMP="$STATE_DIR/cmd.json.tmp"
+printf '{"action":"%s","ts":"%s"}\n' "$ACTION" "$TS" > "$TMP"
+mv "$TMP" "$STATE_DIR/cmd.json"

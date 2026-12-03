@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+dist/
+build/
+*.egg-info/
+runs/
+.DS_Store
+packaging/arch/.build/
+packaging/arch/out/
+packaging/arch/pkg/
+packaging/arch/src/
+*.pkg.tar.*

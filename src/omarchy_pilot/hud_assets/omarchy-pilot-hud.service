@@ -1,0 +1,14 @@
+[Unit]
+Description=Omarchy Pilot — Live Annotation Overlay & Lower-Right Audit Scrubber HUD
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+Environment=OMARCHY_PILOT_HUD_CMD=%h/.local/bin/omarchy-pilot-hud-cmd
+ExecStart=/usr/bin/quickshell -p %h/.config/omarchy-pilot-hud
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

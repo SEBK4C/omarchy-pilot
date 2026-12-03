@@ -1,0 +1,102 @@
+# Maintainer: SEBK4C <sebk4c@tuta.com>
+#
+# Two packages from one source:
+#   omarchy-pilot-node  the machine being controlled: HUD, hotkeys, pause switch (arch: any, ~100 kB)
+#   omarchy-pilot       the controller: CLI + MCP server, with its Python dependencies vendored
+#                       under /usr/lib/omarchy-pilot (hash-locked from uv.lock; Arch has no
+#                       onnxruntime/indra-ocr packages on every architecture)
+#
+# Build the working tree instead of the tag:  packaging/arch/build-local.sh
+pkgbase=omarchy-pilot
+pkgname=(omarchy-pilot omarchy-pilot-node)
+pkgver=0.4.0
+pkgrel=1
+pkgdesc="Fast, audited computer control for Omarchy (Hyprland): decision-model clicks, on-screen HUD, human takeover"
+arch=(x86_64 aarch64)
+url="https://github.com/SEBK4C/omarchy-pilot"
+license=('MIT')
+makedepends=(git uv python)
+options=(!strip !debug)
+source=("omarchy-pilot::git+https://github.com/SEBK4C/omarchy-pilot.git#tag=v${pkgver}")
+sha256sums=('SKIP')
+
+_pyminor() { python -c 'import sys; print(sys.version_info.minor)'; }
+
+build() {
+  cd "$srcdir/omarchy-pilot"
+  export UV_CACHE_DIR="$srcdir/.uv-cache" UV_NO_CONFIG=1 UV_PYTHON=/usr/bin/python UV_PYTHON_DOWNLOADS=never
+
+  # Every dependency pinned to the sha256 recorded in uv.lock.
+  uv export --frozen --no-dev --no-emit-project --format requirements-txt -o "$srcdir/requirements.lock" >/dev/null
+  rm -rf "$srcdir/site" "$srcdir/dist"
+  uv pip install --target "$srcdir/site" --require-hashes -r "$srcdir/requirements.lock"
+  uv build --wheel -o "$srcdir/dist"
+  uv pip install --target "$srcdir/site" --no-deps "$srcdir"/dist/omarchy_pilot-"$pkgver"-*.whl
+  rm -rf "$srcdir/site/bin"            # console scripts pointing at the build python
+  rm -f "$srcdir"/site/omarchy_pilot-*.dist-info/direct_url.json   # records the build path
+}
+
+check() {
+  cd "$srcdir/omarchy-pilot"
+  export PYTHONDONTWRITEBYTECODE=1     # bytecode is compiled in package(), with installed paths
+  PYTHONPATH="$srcdir/site" python -I -c '
+import sys; sys.path.insert(0, sys.argv[1])
+import omarchy_pilot, numpy, PIL, onnxruntime, indra_ocr
+from omarchy_pilot import cli, mcp_server, discovery, node_setup, worker
+assert omarchy_pilot.__version__ == sys.argv[2], omarchy_pilot.__version__
+' "$srcdir/site" "$pkgver"
+  PYTHONPATH="$srcdir/site" python tests/test_worker_logic.py >/dev/null
+  PYTHONPATH="$srcdir/site" python tests/test_discovery.py >/dev/null
+}
+
+_launcher() {  # _launcher <name> <module>
+  install -Dm755 /dev/stdin "$pkgdir/usr/bin/$1" <<PY
+#!/usr/bin/python -I
+import sys
+sys.path.insert(0, "/usr/lib/omarchy-pilot")
+from omarchy_pilot.$2 import main
+sys.exit(main())
+PY
+}
+
+package_omarchy-pilot() {
+  pkgdesc="$pkgdesc (controller: CLI and MCP server)"
+  local m; m=$(_pyminor)
+  depends=("python>=3.$m" "python<3.$((m + 1))" openssh)
+  optdepends=(
+    'omarchy-pilot-node: control this machine too (HUD, hotkeys, pause switch)'
+    'tailscale: find pilot desktops on the tailnet'
+    'tesseract: OCR fallback for the local pre-upload secret gate'
+  )
+
+  install -d "$pkgdir/usr/lib/omarchy-pilot"
+  cp -a "$srcdir/site/." "$pkgdir/usr/lib/omarchy-pilot/"
+  python -m compileall -q -f -s "$pkgdir" "$pkgdir/usr/lib/omarchy-pilot"
+  _launcher omarchy-pilot cli
+  _launcher omarchy-pilot-mcp mcp_server
+  install -Dm644 "$srcdir/omarchy-pilot/README.md" "$pkgdir/usr/share/doc/omarchy-pilot/README.md"
+  install -Dm644 "$srcdir/omarchy-pilot/INSTALL.md" "$pkgdir/usr/share/doc/omarchy-pilot/INSTALL.md"
+  install -Dm644 "$srcdir/omarchy-pilot/LICENSE" "$pkgdir/usr/share/licenses/omarchy-pilot/LICENSE"
+}
+
+package_omarchy-pilot-node() {
+  pkgdesc="$pkgdesc (the controlled desktop: HUD, hotkeys, pause switch)"
+  arch=(any)
+  depends=(python hyprland quickshell grim wtype)
+  optdepends=('tailscale: lets a controller on your tailnet find this machine')
+  install=omarchy-pilot-node.install
+
+  local src="$srcdir/omarchy-pilot/src/omarchy_pilot"
+  install -Dm644 "$src/hud_assets/shell.qml" "$pkgdir/usr/share/omarchy-pilot/hud/shell.qml"
+  install -Dm644 "$src/bar_plugin/manifest.json" "$pkgdir/usr/share/omarchy-pilot/bar-plugin/manifest.json"
+  install -Dm644 "$src/bar_plugin/Panel.qml" "$pkgdir/usr/share/omarchy-pilot/bar-plugin/Panel.qml"
+  install -Dm644 "$src/worker.py" "$pkgdir/usr/share/omarchy-pilot/worker.py"
+  echo "$pkgver" | install -Dm644 /dev/stdin "$pkgdir/usr/share/omarchy-pilot/VERSION"
+  install -Dm755 "$src/hud_assets/omarchy-pilot-hud-cmd" "$pkgdir/usr/bin/omarchy-pilot-hud-cmd"
+  install -Dm755 "$src/node_setup.py" "$pkgdir/usr/bin/omarchy-pilot-node"
+  sed -e 's|%h/.local/bin/omarchy-pilot-hud-cmd|/usr/bin/omarchy-pilot-hud-cmd|' \
+      -e 's|%h/.config/omarchy-pilot-hud|/usr/share/omarchy-pilot/hud|' \
+      "$src/hud_assets/omarchy-pilot-hud.service" |
+    install -Dm644 /dev/stdin "$pkgdir/usr/lib/systemd/user/omarchy-pilot-hud.service"
+  install -Dm644 "$srcdir/omarchy-pilot/LICENSE" "$pkgdir/usr/share/licenses/omarchy-pilot-node/LICENSE"
+}

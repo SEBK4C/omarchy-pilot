@@ -1,0 +1,15 @@
+# Per-repo public-scrub allowlist (safe to commit in a public repository).
+# Add domains, emails, terms, or paths that are explicitly intended to be public here.
+
+[allow]
+domains = [
+  # "my-public-project.org",
+]
+emails = []
+terms = []
+paths = []
+rules = []
+
+# Optional per-repo lookalike overrides keyed by rule id:
+# [replacements]
+# host-example = "my-box"

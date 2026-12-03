@@ -1,0 +1,38 @@
+# Generic Forgejo Actions workflow for pre-public topology/PII/secret checks.
+# Safe to commit into public repositories: contains no private hostnames, tailnets, or tokens.
+#
+# Required Forgejo repo/org configuration:
+#   - Secret: PUBLIC_SCRUB_TOKEN  (read-only Forgejo token with access to the private policy repo)
+#   - Variable: PUBLIC_SCRUB_REPO (path to the private policy repo on this forge)
+name: Public Scrub Check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  scrub-check:
+    runs-on: ops
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Checkout private scrub policy
+        if: ${{ vars.PUBLIC_SCRUB_REPO != '' && secrets.PUBLIC_SCRUB_TOKEN != '' }}
+        env:
+          SCRUB_TOKEN: ${{ secrets.PUBLIC_SCRUB_TOKEN }}
+          SCRUB_REPO: ${{ vars.PUBLIC_SCRUB_REPO }}
+          SERVER_URL: ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+          git -c http.extraHeader="Authorization: token ${SCRUB_TOKEN}" \
+            clone --depth 1 "${SERVER_URL}/${SCRUB_REPO}.git" /tmp/public-scrub
+
+      - name: Run public-scrub check
+        if: ${{ vars.PUBLIC_SCRUB_REPO != '' && secrets.PUBLIC_SCRUB_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          python3 /tmp/public-scrub/bin/public-scrub check . --format github --no-hosts-inventory

@@ -1,0 +1,20 @@
+post_install() {
+  cat <<'MSG'
+>>> omarchy-pilot-node: as your desktop user, inside Hyprland, run once:
+>>>     omarchy-pilot-node setup
+>>> It adds the Omarchy Pilot widget to your top bar, starts the click-through
+>>> annotation overlay, and binds three hotkeys:
+>>>     Super+<  Super+>      scrub the audit screenshots in the top-bar menu
+>>>     Super+Shift+Escape    pause / resume every agent (human takeover)
+>>> A controller reaches this machine over SSH; nothing listens on a port.
+MSG
+}
+
+post_upgrade() {
+  echo ">>> omarchy-pilot-node: refresh the top-bar widget and overlay now with:"
+  echo ">>>     omarchy-pilot-node setup"
+}
+
+pre_remove() {
+  systemctl --global disable omarchy-pilot-hud.service >/dev/null 2>&1 || true
+}
