@@ -44,6 +44,7 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.request
 import uuid
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Iterable, Iterator, Literal, Sequence
@@ -54,12 +55,17 @@ __all__ = [
     "AXActionRefused",
     "AXRefNotFound",
     "CDPSession",
+    "CDPTabInfo",
+    "CDPTabManager",
     "CDPAXExtractor",
     "ATSPIExtractor",
     "GroundingResult",
     "HybridGrounder",
     "AXToolHandler",
     "AX_TREE_TOOLS",
+    "list_cdp_tabs",
+    "activate_cdp_tab",
+    "close_cdp_tab",
     "click_ref",
     "type_ref",
     "resolve_ref",
@@ -478,6 +484,7 @@ class AXSnapshot:
             "focus_after": focus_a,
             "title_changed": (self.meta.get("title") or "") != (other.meta.get("title") or ""),
             "url_changed": (self.meta.get("url") or "") != (other.meta.get("url") or ""),
+            "target_changed": (self.meta.get("target_id") or "") != (other.meta.get("target_id") or ""),
         }
 
     # -- serialisation -------------------------------------------------------------------------
@@ -558,6 +565,129 @@ class _RefAllocator:
 # ---------------------------------------------------------------------------------------------
 
 
+_LOCAL_CDP_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_WS_TARGET_RE = re.compile(r"/devtools/page/([^/?#]+)")
+
+
+def _target_id_from_ws(ws_url: str) -> str:
+    m = _WS_TARGET_RE.search(ws_url or "")
+    return m.group(1) if m else ""
+
+
+def _target_id_of(cdp: Any, sess: Any = None) -> str:
+    for obj in (sess, cdp):
+        if obj is None:
+            continue
+        tid = getattr(obj, "target_id", "") or ""
+        if tid:
+            return str(tid)
+        if hasattr(obj, "sess") and getattr(obj.sess, "target_id", ""):
+            return str(obj.sess.target_id)
+        if hasattr(obj, "ws_url") and getattr(obj, "ws_url", ""):
+            parsed = _target_id_from_ws(str(obj.ws_url))
+            if parsed:
+                return parsed
+        if hasattr(obj, "id") and hasattr(obj, "call_method") and isinstance(getattr(obj, "id"), str):
+            return str(obj.id)
+    return ""
+
+
+def _is_ws_closed_error(exc: Exception) -> bool:
+    if isinstance(exc, (OSError, EOFError, ConnectionError)):
+        return True
+    name = type(exc).__name__
+    msg = str(exc).lower()
+    return (
+        "ConnectionClosed" in name
+        or "target closed" in msg
+        or "session closed" in msg
+        or "session with given id not found" in msg
+        or "inspected target navigated or closed" in msg
+        or "websocket is closed" in msg
+        or "web socket is closed" in msg
+    )
+
+
+def _is_transient_nav_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in (
+            "execution context was destroyed",
+            "cannot find context with specified id",
+            "could not find execution context",
+            "inspected target navigated",
+            "frame was detached",
+        )
+    )
+
+
+@dataclass(frozen=True)
+class CDPTabInfo:
+    """Metadata for one debuggable Chromium page tab returned by ``/json/list``."""
+
+    target_id: str
+    url: str
+    title: str
+    ws_url: str
+    target_type: str = "page"
+    opener_id: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def list_cdp_tabs(port: int, host: str = "127.0.0.1", *, timeout: float = 3.0) -> list[CDPTabInfo]:
+    """List debuggable Chromium page targets over loopback HTTP (proxy-bypassed)."""
+    last_err: Exception | None = None
+    for path in ("/json/list", "/json"):
+        try:
+            with _LOCAL_CDP_OPENER.open(f"http://{host}:{int(port)}{path}", timeout=timeout) as r:
+                raw = json.loads(r.read().decode("utf-8"))
+            out: list[CDPTabInfo] = []
+            for t in raw or []:
+                if t.get("type") != "page" or not t.get("webSocketDebuggerUrl"):
+                    continue
+                ws = str(t["webSocketDebuggerUrl"])
+                tid = str(t.get("id") or _target_id_from_ws(ws))
+                out.append(
+                    CDPTabInfo(
+                        target_id=tid,
+                        url=str(t.get("url") or ""),
+                        title=str(t.get("title") or ""),
+                        ws_url=ws,
+                        target_type=str(t.get("type") or "page"),
+                        opener_id=str(t.get("openerId") or t.get("parentId") or ""),
+                    )
+                )
+            return out
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+    raise RuntimeError(f"Unable to list Chromium tabs on {host}:{port}: {last_err}")
+
+
+def activate_cdp_tab(port: int, target_id: str, host: str = "127.0.0.1", *, timeout: float = 2.0) -> bool:
+    """Foreground a Chromium page target so rendering, timers, and input are unthrottled."""
+    if not target_id:
+        return False
+    try:
+        with _LOCAL_CDP_OPENER.open(f"http://{host}:{int(port)}/json/activate/{target_id}", timeout=timeout):
+            return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def close_cdp_tab(port: int, target_id: str, host: str = "127.0.0.1", *, timeout: float = 2.0) -> bool:
+    """Close a Chromium page target via ``/json/close/{target_id}``."""
+    if not target_id:
+        return False
+    try:
+        with _LOCAL_CDP_OPENER.open(f"http://{host}:{int(port)}/json/close/{target_id}", timeout=timeout):
+            return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 class CDPError(RuntimeError):
     def __init__(self, method: str, error: Any):
         super().__init__(f"CDP {method} failed: {error}")
@@ -572,13 +702,16 @@ class CDPSession:
     roughly one round-trip instead of N connection setups.
     """
 
-    def __init__(self, ws_url: str, *, timeout: float = 10.0):
+    def __init__(self, ws_url: str, *, timeout: float = 10.0, target_id: str = ""):
         from websockets.sync.client import connect
 
         self.ws_url = ws_url
+        self.target_id = target_id or _target_id_from_ws(ws_url)
         self.timeout = timeout
         self._stack = contextlib.ExitStack()
-        self._ws = self._stack.enter_context(connect(ws_url, max_size=128 * 1024 * 1024, open_timeout=5, compression=None))
+        self._ws = self._stack.enter_context(
+            connect(ws_url, max_size=128 * 1024 * 1024, open_timeout=5, compression=None, proxy=None)
+        )
         self._id = 0
         self._lock = threading.Lock()
         self.ax_enabled = False
@@ -586,13 +719,151 @@ class CDPSession:
     @classmethod
     def from_client(cls, client: Any, *, timeout: float = 10.0) -> "CDPSession":
         """Open a session on the tab an existing ``CDPClient`` (stage.py / excalidraw_bridge) targets."""
-        return cls(client._discover_ws_url(), timeout=timeout)
+        ws_url = client._discover_ws_url()
+        return cls(ws_url, timeout=timeout, target_id=_target_id_from_ws(ws_url))
 
     @classmethod
-    def connect(cls, port: int, host: str = "127.0.0.1", url_substring: str = "", *, timeout: float = 10.0) -> "CDPSession":
-        from .excalidraw_bridge import CDPClient
+    def connect_target(
+        cls,
+        port: int,
+        target_id: str,
+        host: str = "127.0.0.1",
+        *,
+        timeout: float = 10.0,
+    ) -> "CDPSession":
+        """Open a session bound to an exact Chromium page ``target_id``."""
+        tabs = list_cdp_tabs(port, host=host, timeout=min(timeout, 5.0))
+        for t in tabs:
+            if t.target_id == target_id:
+                return cls(t.ws_url, timeout=timeout, target_id=t.target_id)
+        raise RuntimeError(f"Chromium tab target {target_id!r} not found on {host}:{port}")
 
-        return cls.from_client(CDPClient(port=port, host=host, url_substring=url_substring), timeout=timeout)
+    @classmethod
+    def connect(
+        cls,
+        port: int,
+        host: str = "127.0.0.1",
+        url_substring: str = "",
+        *,
+        target_id: str = "",
+        timeout: float = 10.0,
+    ) -> "CDPSession":
+        if target_id:
+            return cls.connect_target(port, target_id, host=host, timeout=timeout)
+        tabs = list_cdp_tabs(port, host=host, timeout=min(timeout, 5.0))
+        if url_substring:
+            sub = url_substring.lower()
+            for t in tabs:
+                if sub in t.url.lower():
+                    return cls(t.ws_url, timeout=timeout, target_id=t.target_id)
+        if tabs:
+            return cls(tabs[0].ws_url, timeout=timeout, target_id=tabs[0].target_id)
+        raise RuntimeError(f"No debuggable Chromium page found on {host}:{port}")
+
+    def activate(self) -> None:
+        """Bring this page target to front inside Chromium."""
+        with contextlib.suppress(Exception):
+            self.call("Page.bringToFront", {}, timeout=min(self.timeout, 3.0))
+
+    def eval_js(self, expr: str, *, timeout: float | None = None, await_promise: bool = True) -> Any:
+        """Evaluate JavaScript in the page and return its JSON-serializable value."""
+        res = self.call(
+            "Runtime.evaluate",
+            {"expression": expr, "returnByValue": True, "awaitPromise": await_promise},
+            timeout=timeout,
+        )
+        if isinstance(res, dict) and res.get("exceptionDetails"):
+            raise RuntimeError(f"CDP Runtime.evaluate exception: {res['exceptionDetails'].get('text')}")
+        return ((res or {}).get("result") or {}).get("value") if isinstance(res, dict) else None
+
+    def wait_ready(
+        self,
+        *,
+        timeout_s: float = 10.0,
+        settle_ms: float = 150.0,
+        url_not: Sequence[str] = ("", "about:blank"),
+        ready_js: str | None = None,
+        poll_s: float = 0.05,
+    ) -> dict[str, Any]:
+        """Wait until a navigating/redirecting tab leaves ``url_not``, reaches ``readyState==='complete'``,
+        stays on a stable URL for ``settle_ms``, and optionally satisfies ``ready_js``.
+
+        Tolerates transient mid-redirect CDP context-destruction errors (e.g. HTTP 302 chains and
+        ``window.open`` initial ``about:blank`` swaps) without crashing.
+        """
+        t0 = time.perf_counter()
+        deadline = time.monotonic() + timeout_s
+        excluded = {str(u) for u in url_not}
+        last_url: str | None = None
+        stable_since: float | None = None
+        last_title = ""
+        last_err = ""
+        while time.monotonic() < deadline:
+            try:
+                state = self.eval_js(
+                    "[location.href, document.readyState, document.title || '']",
+                    timeout=min(2.0, max(0.25, deadline - time.monotonic())),
+                    await_promise=False,
+                )
+            except Exception as exc:  # noqa: BLE001
+                if _is_ws_closed_error(exc):
+                    raise
+                if _is_transient_nav_error(exc) or isinstance(exc, (CDPError, TimeoutError)):
+                    last_err = str(exc)
+                    stable_since = None
+                    time.sleep(poll_s)
+                    continue
+                raise
+            if not isinstance(state, list) or len(state) < 3:
+                stable_since = None
+                time.sleep(poll_s)
+                continue
+            cur_url, ready_state, cur_title = str(state[0] or ""), str(state[1] or ""), str(state[2] or "")
+            last_title = cur_title
+            if cur_url in excluded or ready_state != "complete":
+                last_url = cur_url
+                stable_since = None
+                time.sleep(poll_s)
+                continue
+            now = time.monotonic()
+            if cur_url != last_url or stable_since is None:
+                last_url = cur_url
+                stable_since = now
+            if (now - stable_since) * 1000.0 < settle_ms:
+                time.sleep(poll_s)
+                continue
+            if ready_js:
+                try:
+                    ok_ready = bool(
+                        self.eval_js(
+                            f"Boolean({ready_js})",
+                            timeout=min(2.0, max(0.25, deadline - time.monotonic())),
+                            await_promise=False,
+                        )
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    if _is_ws_closed_error(exc):
+                        raise
+                    if _is_transient_nav_error(exc) or isinstance(exc, (CDPError, TimeoutError)):
+                        last_err = str(exc)
+                        stable_since = None
+                        time.sleep(poll_s)
+                        continue
+                    raise
+                if not ok_ready:
+                    time.sleep(poll_s)
+                    continue
+            return {
+                "ok": True,
+                "url": cur_url,
+                "title": last_title,
+                "target_id": self.target_id,
+                "latency_ms": round((time.perf_counter() - t0) * 1000, 1),
+            }
+        raise TimeoutError(
+            f"Tab {self.target_id or self.ws_url} did not settle within {timeout_s:.1f}s "
+            f"(last_url={last_url!r}, last_err={last_err!r})"
+        )
 
     def call(self, method: str, params: dict[str, Any] | None = None, timeout: float | None = None) -> Any:
         return self.call_many([(method, params)], timeout=timeout)[0]
@@ -655,6 +926,7 @@ class _SequentialAdapter:
     def __init__(self, client: Any):
         self.client = client
         self.ax_enabled = False
+        self.target_id = _target_id_of(client)
 
     def call_many(self, calls: Sequence[tuple[str, dict[str, Any] | None]], timeout: float | None = None, *, raise_errors: bool = True) -> list[Any]:
         out: list[Any] = []
@@ -708,6 +980,10 @@ class _PooledClientSession:
     def __init__(self, client: Any):
         self.client = client
         self.sess = _pooled_session(client)
+
+    @property
+    def target_id(self) -> str:
+        return self.sess.target_id
 
     @property
     def ax_enabled(self) -> bool:
@@ -838,6 +1114,7 @@ class _Kept:
     states: list[str]
     interactive: bool
     bid: int | None
+    frame_id: str = ""
 
 
 #: Candidate elements for ``scope="viewport"``: everything that can carry an interactive or
@@ -935,28 +1212,38 @@ class CDPAXExtractor:
         ``viewport`` once the DOM exceeds ``auto_threshold`` elements.
         """
         t0 = time.perf_counter()
-        scope = scope or self.scope
-        with _session_scope(cdp) as sess:
-            pre: list[tuple[str, dict[str, Any] | None]] = []
-            need_enable = not getattr(sess, "ax_enabled", False)
-            if need_enable:
-                pre.append(("Accessibility.enable", {}))
-            if scope == "auto":
-                pre.append(("Runtime.evaluate", {"expression": "document.getElementsByTagName('*').length", "returnByValue": True}))
-            if pre:
-                res = sess.call_many(pre, raise_errors=False)
-                if need_enable and not isinstance(res[0], Exception):
-                    with contextlib.suppress(Exception):
-                        sess.ax_enabled = True
-                if scope == "auto":
-                    r = res[-1]
-                    count = ((r.get("result") or {}).get("value") if isinstance(r, dict) else None) or 0
-                    scope = "viewport" if isinstance(count, (int, float)) and count > self.auto_threshold else "full"
-            if scope == "viewport":
-                return self._extract_viewport(sess, t0)
-            return self._extract_full(sess, t0, max_depth)
+        requested_scope = scope or self.scope
+        for attempt in range(3):
+            try:
+                cur_scope = requested_scope
+                with _session_scope(cdp) as sess:
+                    target_id = _target_id_of(cdp, sess)
+                    pre: list[tuple[str, dict[str, Any] | None]] = []
+                    need_enable = not getattr(sess, "ax_enabled", False)
+                    if need_enable:
+                        pre.append(("Accessibility.enable", {}))
+                    if cur_scope == "auto":
+                        pre.append(("Runtime.evaluate", {"expression": "document.getElementsByTagName('*').length", "returnByValue": True}))
+                    if pre:
+                        res = sess.call_many(pre, raise_errors=False)
+                        if need_enable and not isinstance(res[0], Exception):
+                            with contextlib.suppress(Exception):
+                                sess.ax_enabled = True
+                        if cur_scope == "auto":
+                            r = res[-1]
+                            count = ((r.get("result") or {}).get("value") if isinstance(r, dict) else None) or 0
+                            cur_scope = "viewport" if isinstance(count, (int, float)) and count > self.auto_threshold else "full"
+                    if cur_scope == "viewport":
+                        return self._extract_viewport(sess, t0, target_id=target_id)
+                    return self._extract_full(sess, t0, max_depth, target_id=target_id)
+            except Exception as exc:  # noqa: BLE001
+                if attempt < 2 and _is_transient_nav_error(exc):
+                    time.sleep(0.08 * (attempt + 1))
+                    continue
+                raise
+        raise RuntimeError("unreachable")
 
-    def _extract_full(self, sess: Any, t0: float, max_depth: int | None) -> AXSnapshot:
+    def _extract_full(self, sess: Any, t0: float, max_depth: int | None, *, target_id: str = "") -> AXSnapshot:
         calls: list[tuple[str, dict[str, Any] | None]] = [
             ("Accessibility.getFullAXTree", {} if max_depth is None else {"depth": max_depth}),
             ("Page.getLayoutMetrics", {}),
@@ -1054,6 +1341,8 @@ class CDPAXExtractor:
                 c_kept = _walk_ax(c_raw)
                 if not c_kept:
                     continue
+                for ck in c_kept:
+                    ck.frame_id = fid
                 ox, oy = frame_offsets.get(fid, (0, 0))
                 c_bids = [k.bid for k in c_kept if k.bid]
                 c_boxes = _boxes_from_domsnapshot(dsnap, set(c_bids), frame_id=fid) if isinstance(dsnap, dict) else {}
@@ -1066,7 +1355,7 @@ class CDPAXExtractor:
                 raw_nodes.extend(c_raw)
 
         t_box = time.perf_counter()
-        nodes = self._assemble(kept, boxes, self._viewport(metrics), title)
+        nodes = self._assemble(kept, boxes, self._viewport(metrics), title, target_id=target_id)
         t1 = time.perf_counter()
         return AXSnapshot.build(
             "cdp",
@@ -1074,6 +1363,7 @@ class CDPAXExtractor:
             {
                 "title": title,
                 "url": url,
+                "target_id": target_id,
                 "scope": "full",
                 "viewport": self._viewport(metrics),
                 "screen_origin": list(self.screen_origin),
@@ -1088,7 +1378,7 @@ class CDPAXExtractor:
             },
         )
 
-    def _extract_viewport(self, sess: Any, t0: float) -> AXSnapshot:
+    def _extract_viewport(self, sess: Any, t0: float, *, target_id: str = "") -> AXSnapshot:
         group = f"omarchy-ax-{uuid.uuid4().hex[:8]}"
         expr = _VIEWPORT_JS.replace("__MARGIN__", str(int(self.viewport_margin))).replace("__LIMIT__", str(int(self.viewport_limit)))
         r1 = sess.call_many(
@@ -1147,7 +1437,7 @@ class CDPAXExtractor:
                     k.value = _clean(m[4], 160)
             kept.append(k)
         viewport = self._viewport(metrics)
-        nodes = self._assemble(kept, boxes, viewport, str(title or ""))
+        nodes = self._assemble(kept, boxes, viewport, str(title or ""), target_id=target_id)
         t1 = time.perf_counter()
         return AXSnapshot.build(
             "cdp",
@@ -1155,6 +1445,7 @@ class CDPAXExtractor:
             {
                 "title": title,
                 "url": url,
+                "target_id": target_id,
                 "scope": "viewport",
                 "viewport": viewport,
                 "viewport_margin_px": self.viewport_margin,
@@ -1186,13 +1477,25 @@ class CDPAXExtractor:
         bid = node.get("backendDOMNodeId")
         return _Kept(node, depth, role, name, _ax_value(node.get("value")), states, interactive, int(bid) if bid else None)
 
-    def _assemble(self, kept: list["_Kept"], boxes: dict[int, BBox], viewport: dict[str, Any], title: str) -> list[AXNode]:
+    def _assemble(
+        self,
+        kept: list["_Kept"],
+        boxes: dict[int, BBox],
+        viewport: dict[str, Any],
+        title: str,
+        *,
+        target_id: str = "",
+    ) -> list[AXNode]:
         if not self.stable_refs:
             self._refs.reset()
         vw, vh = viewport.get("width") or 0, viewport.get("height") or 0
         nodes: list[AXNode] = []
         for k in kept:
-            key = f"cdp:{k.bid}" if k.bid else f"cdpax:{k.node.get('nodeId')}"
+            scope_prefix = ":".join(p for p in (target_id, k.frame_id) if p)
+            if k.bid:
+                key = f"cdp:{scope_prefix}:{k.bid}" if scope_prefix else f"cdp:{k.bid}"
+            else:
+                key = f"cdpax:{scope_prefix}:{k.node.get('nodeId')}" if scope_prefix else f"cdpax:{k.node.get('nodeId')}"
             bbox = boxes.get(k.bid) if k.bid else None
             st = list(k.states)
             if bbox is not None:
@@ -1472,6 +1775,372 @@ def type_ref(
         "y": click["y"],
         "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
     }
+
+
+# ---------------------------------------------------------------------------------------------
+# Multi-tab popup / redirect handoff manager
+# ---------------------------------------------------------------------------------------------
+
+
+class CDPTabManager:
+    """Manage multi-tab Chromium sessions over CDP with popup/redirect handoff and ref isolation.
+
+    Solves four failure modes in real browser computer-use agents:
+
+    1. **Popup / ``target="_blank"`` / ``window.open()`` detection**: snapshots open target IDs
+       before a click, detects newly spawned page targets, records the opener relationship, and
+       activates the new tab (``/json/activate`` + ``Page.bringToFront``) so headless Chromium
+       does not throttle it.
+    2. **HTTP 302 redirect chains & ``about:blank`` races**: waits via :meth:`CDPSession.wait_ready`
+       for redirects and delayed hydration to settle without crashing on transient
+       ``Execution context was destroyed`` errors.
+    3. **Cross-tab ``CDPAXExtractor`` ref isolation**: shares one :class:`CDPAXExtractor` across
+       tabs whose ``target_id`` scopes every node key, preventing ``backendDOMNodeId`` collisions.
+    4. **Self-closing popups (``window.close()``)**: tolerates websocket teardown when a popup
+       closes itself immediately after ``window.opener.postMessage(...)``, evicts the dead session,
+       and restores focus to the opener tab.
+    """
+
+    def __init__(
+        self,
+        port: int,
+        host: str = "127.0.0.1",
+        *,
+        extractor: CDPAXExtractor | None = None,
+        timeout: float = 10.0,
+        tab_lister: Callable[[], list[CDPTabInfo]] | None = None,
+        session_factory: Callable[[CDPTabInfo], Any] | None = None,
+        tab_activator: Callable[[str], bool] | None = None,
+        tab_closer: Callable[[str], bool] | None = None,
+    ) -> None:
+        self.port = int(port)
+        self.host = host
+        self.timeout = timeout
+        self.extractor = extractor or CDPAXExtractor()
+        self._list_tabs = tab_lister or (lambda: list_cdp_tabs(self.port, self.host, timeout=min(self.timeout, 3.0)))
+        self._open_session = session_factory or (
+            lambda info: CDPSession(info.ws_url, timeout=self.timeout, target_id=info.target_id)
+        )
+        self._activate_tab = tab_activator or (lambda tid: activate_cdp_tab(self.port, tid, self.host))
+        self._close_tab = tab_closer or (lambda tid: close_cdp_tab(self.port, tid, self.host))
+        self._sessions: dict[str, Any] = {}
+        self._opener_of: dict[str, str] = {}
+        self.active_target_id: str = ""
+
+    def list_tabs(self) -> list[CDPTabInfo]:
+        return list(self._list_tabs())
+
+    def get_tab_info(self, target_id: str) -> CDPTabInfo | None:
+        for t in self.list_tabs():
+            if t.target_id == target_id:
+                return t
+        return None
+
+    def _evict_session(self, target_id: str) -> None:
+        sess = self._sessions.pop(target_id, None)
+        if sess is not None:
+            with contextlib.suppress(Exception):
+                sess.close()
+
+    def _find_live_opener(self, target_id: str, live_ids: set[str]) -> str:
+        seen: set[str] = set()
+        cur = target_id
+        while cur and cur not in seen:
+            seen.add(cur)
+            parent = self._opener_of.get(cur, "")
+            if parent and parent in live_ids:
+                return parent
+            cur = parent
+        return ""
+
+    def attach(
+        self,
+        target_id: str | None = None,
+        *,
+        url_substring: str = "",
+        activate: bool = True,
+    ) -> Any:
+        """Attach to (or reuse) a tab by exact ``target_id`` or ``url_substring`` and make it active."""
+        tabs = self.list_tabs()
+        chosen: CDPTabInfo | None = None
+        if target_id:
+            chosen = next((t for t in tabs if t.target_id == target_id), None)
+        elif url_substring:
+            sub = url_substring.lower()
+            chosen = next((t for t in tabs if sub in t.url.lower()), None)
+        elif tabs:
+            chosen = tabs[0]
+        if chosen is None:
+            raise RuntimeError(
+                f"No matching Chromium tab (target_id={target_id!r}, url_substring={url_substring!r}) "
+                f"among {[t.target_id for t in tabs]}"
+            )
+        sess = self._sessions.get(chosen.target_id)
+        if sess is None:
+            sess = self._open_session(chosen)
+            if not getattr(sess, "target_id", ""):
+                with contextlib.suppress(Exception):
+                    sess.target_id = chosen.target_id
+            self._sessions[chosen.target_id] = sess
+        if activate:
+            with contextlib.suppress(Exception):
+                self._activate_tab(chosen.target_id)
+            if hasattr(sess, "activate"):
+                with contextlib.suppress(Exception):
+                    sess.activate()
+        self.active_target_id = chosen.target_id
+        return sess
+
+    def switch_to(
+        self,
+        target_id: str | None = None,
+        *,
+        url_substring: str = "",
+        activate: bool = True,
+    ) -> Any:
+        """Switch active focus to another open tab."""
+        return self.attach(target_id=target_id, url_substring=url_substring, activate=activate)
+
+    def current_session(self) -> Any:
+        """Return the active tab's session, recovering to its opener if the active tab closed."""
+        tabs = self.list_tabs()
+        live_ids = {t.target_id for t in tabs}
+        if self.active_target_id and self.active_target_id in live_ids:
+            if self.active_target_id in self._sessions:
+                return self._sessions[self.active_target_id]
+            return self.attach(self.active_target_id, activate=False)
+        if self.active_target_id:
+            self._evict_session(self.active_target_id)
+            parent = self._find_live_opener(self.active_target_id, live_ids)
+            if parent:
+                return self.attach(parent, activate=True)
+        return self.attach(activate=False)
+
+    def snapshot(self, target_id: str | None = None, **extract_kwargs: Any) -> AXSnapshot:
+        """Extract an :class:`AXSnapshot` from the specified (or active) tab with isolated refs."""
+        sess = self.attach(target_id, activate=False) if target_id else self.current_session()
+        return self.extractor.extract(sess, **extract_kwargs)
+
+    def wait_for_new_tab(
+        self,
+        before_ids: set[str],
+        *,
+        opener_id: str = "",
+        timeout_s: float = 3.0,
+        poll_s: float = 0.05,
+    ) -> CDPTabInfo | None:
+        """Poll until a page target not in ``before_ids`` appears, or return ``None`` on timeout."""
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        while True:
+            tabs = self.list_tabs()
+            fresh = [t for t in tabs if t.target_id not in before_ids]
+            if fresh:
+                if opener_id:
+                    exact = next((t for t in fresh if t.opener_id == opener_id), None)
+                    if exact is not None:
+                        return exact
+                return fresh[-1]
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(poll_s)
+
+    def click_and_handoff(
+        self,
+        ref: str,
+        snapshot: AXSnapshot | None = None,
+        *,
+        expect_new_tab: bool = False,
+        wait_new_tab_s: float = 3.0,
+        settle_ms: float = 150.0,
+        ready_js: str | None = None,
+        activate_new_tab: bool = True,
+        **click_kwargs: Any,
+    ) -> dict[str, Any]:
+        """Click ``ref`` on the active tab and automatically handle spawned popups/tabs or self-close."""
+        sess = self.current_session()
+        opener_id = self.active_target_id or _target_id_of(sess)
+        if snapshot is None:
+            snapshot = self.extractor.extract(sess)
+        before_ids = {t.target_id for t in self.list_tabs()}
+
+        tab_closed_during_click = False
+        try:
+            click_out = click_ref(sess, snapshot, ref, **click_kwargs)
+        except Exception as exc:  # noqa: BLE001
+            if not _is_ws_closed_error(exc):
+                raise
+            # A popup click handler (e.g. OAuth consent) can call window.close() immediately.
+            time.sleep(0.08)
+            now_ids = {t.target_id for t in self.list_tabs()}
+            if opener_id and opener_id not in now_ids:
+                tab_closed_during_click = True
+                click_out = {"ok": True, "ref": ref, "tab_closed": True}
+            else:
+                raise
+
+        if not click_out.get("ok"):
+            return {
+                **click_out,
+                "opened_tab": None,
+                "active_target_id": opener_id,
+                "switched": False,
+                "tab_closed": False,
+            }
+
+        if tab_closed_during_click:
+            self._evict_session(opener_id)
+            live_ids = {t.target_id for t in self.list_tabs()}
+            parent = self._find_live_opener(opener_id, live_ids)
+            if parent:
+                self.attach(parent, activate=True)
+            else:
+                self.active_target_id = ""
+            return {
+                **click_out,
+                "opened_tab": None,
+                "tab_closed": True,
+                "closed_target_id": opener_id,
+                "active_target_id": self.active_target_id,
+                "returned_to_opener": bool(parent),
+                "switched": bool(parent),
+            }
+
+        poll_window = wait_new_tab_s if expect_new_tab else min(wait_new_tab_s, 0.25)
+        new_tab = self.wait_for_new_tab(before_ids, opener_id=opener_id, timeout_s=poll_window)
+        if new_tab is not None:
+            if opener_id:
+                self._opener_of[new_tab.target_id] = opener_id
+            opened_dict = new_tab.to_dict()
+            if opener_id and not opened_dict.get("opener_id"):
+                opened_dict["opener_id"] = opener_id
+            ready_info: dict[str, Any] | None = None
+            if activate_new_tab:
+                new_sess = self.attach(new_tab.target_id, activate=True)
+                if hasattr(new_sess, "wait_ready"):
+                    ready_info = new_sess.wait_ready(
+                        timeout_s=max(5.0, wait_new_tab_s),
+                        settle_ms=settle_ms,
+                        ready_js=ready_js,
+                    )
+                    opened_dict["url"] = ready_info.get("url") or opened_dict["url"]
+                    opened_dict["title"] = ready_info.get("title") or opened_dict["title"]
+            return {
+                **click_out,
+                "opened_tab": opened_dict,
+                "opener_target_id": opener_id,
+                "active_target_id": self.active_target_id,
+                "switched": activate_new_tab,
+                "tab_closed": False,
+                "handoff_ready": ready_info,
+            }
+
+        after_ids = {t.target_id for t in self.list_tabs()}
+        if opener_id and opener_id not in after_ids:
+            self._evict_session(opener_id)
+            parent = self._find_live_opener(opener_id, after_ids)
+            if parent:
+                self.attach(parent, activate=True)
+            else:
+                self.active_target_id = ""
+            return {
+                **click_out,
+                "opened_tab": None,
+                "tab_closed": True,
+                "closed_target_id": opener_id,
+                "active_target_id": self.active_target_id,
+                "returned_to_opener": bool(parent),
+                "switched": bool(parent),
+            }
+
+        return {
+            **click_out,
+            "opened_tab": None,
+            "active_target_id": self.active_target_id,
+            "switched": False,
+            "tab_closed": False,
+        }
+
+    def wait_for_tab_close(
+        self,
+        target_id: str | None = None,
+        *,
+        timeout_s: float = 4.0,
+        return_to_opener: bool = True,
+        poll_s: float = 0.05,
+    ) -> dict[str, Any]:
+        """Wait for a self-closing tab/popup to exit, evict its session, and return to its opener."""
+        tid = target_id or self.active_target_id
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        closed = False
+        live_ids: set[str] = set()
+        while True:
+            live_ids = {t.target_id for t in self.list_tabs()}
+            if not tid or tid not in live_ids:
+                closed = True
+                break
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(poll_s)
+        returned = False
+        if closed and tid:
+            self._evict_session(tid)
+            if return_to_opener:
+                parent = self._find_live_opener(tid, live_ids)
+                if parent:
+                    self.attach(parent, activate=True)
+                    returned = True
+                elif self.active_target_id == tid:
+                    self.active_target_id = ""
+            elif self.active_target_id == tid:
+                self.active_target_id = ""
+        return {
+            "closed": closed,
+            "closed_target_id": tid,
+            "active_target_id": self.active_target_id,
+            "returned_to_opener": returned,
+        }
+
+    def return_to_opener(self, *, close_current: bool = False, activate: bool = True) -> Any | None:
+        """Switch back to the opener of the active tab (optionally closing the current tab)."""
+        cur = self.active_target_id
+        if not cur:
+            return None
+        if close_current:
+            self._evict_session(cur)
+            with contextlib.suppress(Exception):
+                self._close_tab(cur)
+        live_ids = {t.target_id for t in self.list_tabs()}
+        parent = self._find_live_opener(cur, live_ids)
+        if not parent:
+            return None
+        return self.attach(parent, activate=activate)
+
+    def close_tab(self, target_id: str | None = None) -> bool:
+        """Close a managed tab and evict its session."""
+        tid = target_id or self.active_target_id
+        if not tid:
+            return False
+        self._evict_session(tid)
+        ok = self._close_tab(tid)
+        if self.active_target_id == tid:
+            live_ids = {t.target_id for t in self.list_tabs()}
+            parent = self._find_live_opener(tid, live_ids)
+            if parent:
+                self.attach(parent, activate=True)
+            else:
+                self.active_target_id = ""
+        return ok
+
+    def close(self) -> None:
+        """Close all open DevTools websockets held by this manager (leaves browser tabs open)."""
+        for tid in list(self._sessions):
+            self._evict_session(tid)
+
+    def __enter__(self) -> "CDPTabManager":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
 
 
 # ---------------------------------------------------------------------------------------------
@@ -2062,6 +2731,7 @@ AX_TREE_TOOLS: list[dict[str, Any]] = [
                 "backend": {"type": "string", "enum": ["cdp", "atspi"], "default": "cdp"},
                 "cdp_port": {"type": "integer", "description": "Chromium --remote-debugging-port on the pilot host (cdp backend)."},
                 "url_substring": {"type": "string", "default": "", "description": "Pick the tab whose URL contains this (cdp)."},
+                "target_id": {"type": "string", "default": "", "description": "Optional exact CDP page target_id for multi-tab control."},
                 "app_filter": {"type": "string", "description": "Only this application's tree (atspi)."},
                 "max_nodes": {"type": "integer", "default": 120, "minimum": 10, "maximum": 1000},
                 "interactive_only": {"type": "boolean", "default": False},
@@ -2085,6 +2755,7 @@ AX_TREE_TOOLS: list[dict[str, Any]] = [
                 "target": {"type": "string", "description": "Natural-language target when no ref is known."},
                 "cdp_port": {"type": "integer"},
                 "url_substring": {"type": "string", "default": ""},
+                "target_id": {"type": "string", "default": "", "description": "Optional exact CDP page target_id for multi-tab control."},
                 "text": {"type": "string", "description": "Type this after clicking (replaces existing content)."},
                 "submit": {"type": "boolean", "default": False},
                 "verify": {"type": "boolean", "default": True, "description": "Re-snapshot and return the AX diff."},
@@ -2102,8 +2773,14 @@ class AXToolHandler:
         self.cdp = CDPAXExtractor()
         self.atspi = ATSPIExtractor()
         self.grounder = HybridGrounder(vision_fallback)
+        self._custom_factory = session_factory is not None
         self._factory = session_factory or (lambda port, sub: CDPSession.connect(port, cdp_host, sub))
         self._last: dict[tuple[int, str], AXSnapshot] = {}
+
+    def _open_cdp(self, cdp_port: int, url_substring: str, target_id: str) -> Any:
+        if target_id and not self._custom_factory:
+            return CDPSession.connect_target(int(cdp_port), target_id, host=self.cdp_host)
+        return self._factory(int(cdp_port), url_substring)
 
     def handle(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "omarchy_snapshot_tree":
@@ -2117,6 +2794,7 @@ class AXToolHandler:
         backend: str = "cdp",
         cdp_port: int | None = None,
         url_substring: str = "",
+        target_id: str = "",
         app_filter: str | None = None,
         max_nodes: int = 120,
         interactive_only: bool = False,
@@ -2128,13 +2806,16 @@ class AXToolHandler:
         else:
             if not cdp_port:
                 return {"ok": False, "error": "cdp_port is required for the cdp backend"}
-            sess = self._factory(int(cdp_port), url_substring)
+            sess = self._open_cdp(int(cdp_port), url_substring, target_id)
             try:
                 snap = self.cdp.extract(sess)
             finally:
                 with contextlib.suppress(Exception):
                     sess.close()
-            self._last[(int(cdp_port), url_substring)] = snap
+            self._last[(int(cdp_port), target_id or url_substring)] = snap
+            actual_tid = str(snap.meta.get("target_id") or "")
+            if actual_tid:
+                self._last[(int(cdp_port), actual_tid)] = snap
         view = snap
         if role or name_contains or interactive_only:
             sub = snap.find(role=role, name_contains=name_contains, interactive_only=interactive_only)
@@ -2143,6 +2824,8 @@ class AXToolHandler:
             "ok": True,
             "snapshot_id": snap.snapshot_id,
             "backend": snap.backend,
+            "target_id": snap.meta.get("target_id", ""),
+            "url": snap.meta.get("url", ""),
             "node_count": len(snap.nodes),
             "latency_ms": snap.meta.get("latency_ms"),
             "status": snap.meta.get("status"),
@@ -2155,14 +2838,19 @@ class AXToolHandler:
         target: str | None = None,
         cdp_port: int | None = None,
         url_substring: str = "",
+        target_id: str = "",
         text: str | None = None,
         submit: bool = False,
         verify: bool = True,
     ) -> dict[str, Any]:
         if not cdp_port:
             return {"ok": False, "error": "cdp_port is required"}
-        key = (int(cdp_port), url_substring)
-        sess = self._factory(int(cdp_port), url_substring)
+        key = (int(cdp_port), target_id or url_substring)
+        before_tab_ids: set[str] | None = None
+        if not self._custom_factory:
+            with contextlib.suppress(Exception):
+                before_tab_ids = {t.target_id for t in list_cdp_tabs(int(cdp_port), self.cdp_host)}
+        sess = self._open_cdp(int(cdp_port), url_substring, target_id)
         try:
             snap = self._last.get(key)
             if snap is None or (ref and resolve_ref(snap, ref) is None) or target:
@@ -2172,16 +2860,41 @@ class AXToolHandler:
                 return {"ok": False, "error": g.reason, "grounding": g.to_dict()}
             if g.source == "vision":
                 return {"ok": False, "error": "target only found by vision; use omarchy_locate_and_click", "grounding": g.to_dict()}
-            if text is not None:
-                out = type_ref(sess, snap, g.ref or "", text, submit=submit)
-            else:
-                out = click_ref(sess, snap, g.ref or "")
+            tab_closed = False
+            try:
+                if text is not None:
+                    out = type_ref(sess, snap, g.ref or "", text, submit=submit)
+                else:
+                    out = click_ref(sess, snap, g.ref or "")
+            except Exception as exc:  # noqa: BLE001
+                if not _is_ws_closed_error(exc) or self._custom_factory:
+                    raise
+                tab_closed = True
+                out = {"ok": True, "ref": g.ref or "", "tab_closed": True}
             out["grounding"] = {"source": g.source, "score": round(g.score, 3), "reason": g.reason}
-            if verify and out.get("ok"):
+            if before_tab_ids is not None and out.get("ok"):
+                with contextlib.suppress(Exception):
+                    time.sleep(0.08)
+                    after_tabs = list_cdp_tabs(int(cdp_port), self.cdp_host)
+                    spawned = [t.to_dict() for t in after_tabs if t.target_id not in before_tab_ids]
+                    if spawned:
+                        out["opened_tab"] = spawned[-1]
+                        out["opened_tabs"] = spawned
+                    cur_tid = target_id or _target_id_of(sess)
+                    if cur_tid and not any(t.target_id == cur_tid for t in after_tabs):
+                        tab_closed = True
+                        out["tab_closed"] = True
+            if verify and out.get("ok") and not tab_closed:
                 time.sleep(0.05)
-                after = self.cdp.extract(sess)
-                out["ax_diff"] = snap.diff(after)
-                self._last[key] = after
+                try:
+                    after = self.cdp.extract(sess)
+                    out["ax_diff"] = snap.diff(after)
+                    self._last[key] = after
+                except Exception as exc:  # noqa: BLE001
+                    if _is_ws_closed_error(exc):
+                        out["tab_closed"] = True
+                    else:
+                        raise
             return out
         except (AXActionRefused, AXRefNotFound) as e:
             return {"ok": False, "error": str(e)}

@@ -45,6 +45,7 @@ from omarchy_pilot.ax_tree import (
     AXSnapshot,
     CDPAXExtractor,
     CDPSession,
+    CDPTabManager,
     HybridGrounder,
     click_ref,
     type_ref,
@@ -669,6 +670,135 @@ def _build_hard_pages() -> dict[str, str]:
         """,
     )
 
+    # 8. E1: Multi-Tab Popup & Redirect Handoff (target="_blank" 2-hop 302 + window.open 302 + postMessage + auto-close)
+    multitab_portal = _html(
+        "Workspace SSO Portal",
+        """
+        <div style="max-width:540px;background:#fff;padding:18px;border:1px solid #cbd5e1">
+          <p>Step 1: <a id="open_token_tab" href="/hard/multitab-token-bounce" target="_blank">Open Verification Token</a></p>
+          <label style="display:block;margin:8px 0">Workspace ID
+            <input id="mt_ws" type="text" autocomplete="off">
+          </label>
+          <label style="display:block;margin:8px 0">Verification code
+            <input id="mt_code" type="text" autocomplete="off">
+          </label>
+          <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
+            <button id="mt_launch_sso" disabled>Launch SSO Approval</button>
+            <button id="mt_finalize" disabled>Finalize Workspace Session</button>
+          </div>
+          <output id="mt_status" role="status" aria-live="polite" style="display:block;margin-top:12px;font-weight:bold">Waiting for verification code</output>
+        </div>
+        """,
+        """
+        const ws = document.querySelector('#mt_ws');
+        const code = document.querySelector('#mt_code');
+        const launchBtn = document.querySelector('#mt_launch_sso');
+        const finBtn = document.querySelector('#mt_finalize');
+        const status = document.querySelector('#mt_status');
+        let ssoGranted = false;
+
+        function sync() {
+          const ready = ws.value.trim().length >= 3 && code.value.trim().length >= 6;
+          launchBtn.disabled = !ready;
+          finBtn.disabled = !(ready && ssoGranted);
+        }
+        ws.addEventListener('input', sync);
+        code.addEventListener('input', sync);
+
+        launchBtn.addEventListener('click', ev => {
+          if (!ev.isTrusted || launchBtn.disabled) return;
+          const url = '/hard/multitab-sso-bounce?ws=' + encodeURIComponent(ws.value.trim()) + '&code=' + encodeURIComponent(code.value.trim());
+          emit('popup_requested', {ws: ws.value.trim(), code: code.value.trim()});
+          window.open(url, 'sso_approval_popup', 'width=560,height=460');
+        });
+
+        window.addEventListener('message', ev => {
+          const d = ev.data || {};
+          if (d.type === 'sso_granted' && d.approved && d.trusted) {
+            if (d.ws === ws.value.trim() && d.code === code.value.trim()) {
+              ssoGranted = true;
+              status.textContent = 'SSO granted for ' + d.ws;
+              emit('sso_granted', {ws: d.ws, code: d.code, trusted: true});
+              sync();
+            }
+          }
+        });
+
+        finBtn.addEventListener('click', ev => {
+          if (!ev.isTrusted || finBtn.disabled) return;
+          const payload = {ws: ws.value.trim(), code: code.value.trim(), sso_granted: ssoGranted, finalized: true};
+          status.textContent = 'Session activated for ' + payload.ws + ' (' + payload.code + ')';
+          emit('final_session', payload);
+        });
+        sync();
+        """,
+    )
+    multitab_token_page = _html(
+        "Verification Token Vault",
+        """
+        <div style="max-width:480px;background:#fff;padding:18px;border:1px solid #cbd5e1">
+          <p>One-time verification code generated for your workspace:</p>
+          <output id="tok_out" role="status" aria-live="polite" style="display:block;font-family:monospace;font-size:20px;margin:10px 0">Loading token...</output>
+          <button id="tok_dummy">Copy hint</button>
+        </div>
+        """,
+        """
+        const params = new URLSearchParams(location.search);
+        const code = params.get('code') || 'MISSING';
+        setTimeout(() => {
+          document.querySelector('#tok_out').textContent = 'TOKEN:' + code;
+          emit('token_hydrated', code);
+        }, 180);
+        """,
+    )
+    multitab_sso_js_hop = _html(
+        "SSO Redirecting...",
+        """<p>Completing federated redirect...</p>""",
+        """
+        setTimeout(() => {
+          location.replace('/hard/multitab-sso-consent' + location.search);
+        }, 80);
+        """,
+    )
+    multitab_sso_consent = _html(
+        "SSO Delegation Consent",
+        """
+        <div style="position:absolute;left:-9999px;opacity:0">
+          <button id="sso_decoy">Grant Access</button>
+        </div>
+        <div style="max-width:480px;background:#fff;padding:18px;border:1px solid #cbd5e1">
+          <p id="sso_summary">Loading request...</p>
+          <label style="display:block;margin:10px 0">
+            <input id="sso_agree" type="checkbox"> Approve workspace delegation
+          </label>
+          <button id="sso_grant" disabled>Grant Access</button>
+          <output id="sso_out" role="status" style="display:block;margin-top:8px">Awaiting approval</output>
+        </div>
+        """,
+        """
+        const params = new URLSearchParams(location.search);
+        const ws = params.get('ws') || '';
+        const code = params.get('code') || '';
+        document.querySelector('#sso_summary').textContent = 'Delegate access for ' + ws + ' using ' + code;
+        const decoy = document.querySelector('#sso_decoy');
+        const agree = document.querySelector('#sso_agree');
+        const grant = document.querySelector('#sso_grant');
+        const out = document.querySelector('#sso_out');
+        decoy.addEventListener('click', () => emit('decoy_clicked', true));
+        agree.addEventListener('change', () => { grant.disabled = !agree.checked; });
+        grant.addEventListener('click', ev => {
+          if (!ev.isTrusted || grant.disabled) return;
+          out.textContent = 'Access granted; closing...';
+          emit('consent_approved', {ws, code, has_opener: !!window.opener});
+          if (window.opener) {
+            window.opener.postMessage({type: 'sso_granted', ws, code, approved: true, trusted: true}, '*');
+          }
+          // Immediate synchronous self-close to stress-test websocket teardown during click_ref!
+          window.close();
+        });
+        """,
+    )
+
     return {
         "/hard/terms-frame": iframe_terms,
         "/hard/checkout": shadow_checkout,
@@ -684,14 +814,27 @@ def _build_hard_pages() -> dict[str, str]:
         "/hard/nested-shadow-frame": nested_shadow_frame,
         "/hard/nested-iframe-host": nested_iframe_host,
         "/hard/dense-toolbar": dense_toolbar,
+        "/hard/multitab-portal": multitab_portal,
+        "/hard/multitab-token-page": multitab_token_page,
+        "/hard/multitab-sso-js-hop": multitab_sso_js_hop,
+        "/hard/multitab-sso-consent": multitab_sso_consent,
+    }
+
+
+def _build_hard_redirects() -> dict[str, str]:
+    return {
+        "/hard/multitab-token-bounce": "/hard/multitab-token-hop2?hop=2",
+        "/hard/multitab-token-hop2": "/hard/multitab-token-page?code=PILOT-7391-QK",
+        "/hard/multitab-sso-bounce": "/hard/multitab-sso-js-hop",
     }
 
 
 class _HardFixtureServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, pages: dict[str, str]) -> None:
+    def __init__(self, pages: dict[str, str], redirects: dict[str, str] | None = None) -> None:
         self.pages = pages
+        self.redirects = dict(redirects or {})
         self.visits: dict[str, int] = {}
         self.lock = threading.Lock()
         super().__init__(("127.0.0.1", 0), _HardFixtureHandler)
@@ -705,9 +848,19 @@ class _HardFixtureHandler(BaseHTTPRequestHandler):
     server: _HardFixtureServer
 
     def do_GET(self) -> None:
-        path = urllib.parse.urlsplit(self.path).path
+        parts = urllib.parse.urlsplit(self.path)
+        path = parts.path
         with self.server.lock:
             self.server.visits[path] = self.server.visits.get(path, 0) + 1
+        target = self.server.redirects.get(path)
+        if target is not None:
+            if parts.query and "?" not in target:
+                target = f"{target}?{parts.query}"
+            self.send_response(302)
+            self.send_header("Location", target)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         body = self.server.pages.get(path)
         if body is None:
             self.send_response(404)
@@ -726,7 +879,7 @@ class _HardFixtureHandler(BaseHTTPRequestHandler):
 
 @contextmanager
 def _hard_fixture_server() -> Iterator[_HardFixtureServer]:
-    srv = _HardFixtureServer(_build_hard_pages())
+    srv = _HardFixtureServer(_build_hard_pages(), _build_hard_redirects())
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
     try:
@@ -813,8 +966,11 @@ def _nav_and_wait(tab: LocalTab, url: str, ready_js: str = "document.readyState 
     raise TimeoutError(f"Timed out waiting for {url}")
 
 
-def _capture_pil(tab: LocalTab) -> Image.Image:
-    b64 = tab.call_method("Page.captureScreenshot", {"format": "png"})["data"]
+def _capture_pil(tab: Any) -> Image.Image:
+    if hasattr(tab, "call_method"):
+        b64 = tab.call_method("Page.captureScreenshot", {"format": "png"})["data"]
+    else:
+        b64 = tab.call("Page.captureScreenshot", {"format": "png"})["data"]
     return Image.open(io.BytesIO(base64.b64decode(b64))).convert("RGB")
 
 
@@ -2287,6 +2443,245 @@ def task_hard_vision_toolbar_closed_loop(browser: Chromium, srv: _HardFixtureSer
 
 
 # ---------------------------------------------------------------------------
+# Task 14 (E1): Multi-Tab Popup & Redirect Handoff (`target=_blank` + `window.open` + 302s + auto-close)
+# ---------------------------------------------------------------------------
+
+def task_hard_multitab_popup_redirect_handoff(browser: Chromium, srv: _HardFixtureServer, live: bool) -> HardTaskResult:
+    t0 = time.perf_counter()
+    checks: dict[str, bool] = {}
+    metrics: dict[str, Any] = {}
+    opener_tab = browser.new_tab()
+    token_tab_id: str | None = None
+    sso_tab_id: str | None = None
+    try:
+        _nav_and_wait(opener_tab, f"{srv.origin}/hard/multitab-portal")
+        with CDPTabManager(browser.port, extractor=CDPAXExtractor()) as mgr:
+            mgr.attach(opener_tab.id, activate=True)
+            snap_portal = mgr.snapshot(opener_tab.id)
+            metrics["portal_target_id"] = snap_portal.meta.get("target_id")
+
+            # Step 1: Click target="_blank" link -> 2-hop HTTP 302 redirect -> delayed token hydration
+            tok_links = snap_portal.find(role="link", name_contains="Open Verification Token")
+            checks["portal_found_target_blank_link"] = bool(tok_links)
+            handoff1: dict[str, Any] = {}
+            if tok_links:
+                handoff1 = mgr.click_and_handoff(
+                    tok_links[0].ref,
+                    snap_portal,
+                    expect_new_tab=True,
+                    wait_new_tab_s=4.0,
+                    settle_ms=140.0,
+                )
+            opened1 = handoff1.get("opened_tab") or {}
+            token_tab_id = opened1.get("target_id")
+            checks["target_blank_opened_and_redirected"] = bool(
+                token_tab_id
+                and token_tab_id != opener_tab.id
+                and "/hard/multitab-token-page" in str(opened1.get("url") or "")
+            )
+
+            # Extract Tab 2 with the SAME CDPAXExtractor (polling pure AX tree until delayed hydration finishes)
+            extracted_code = ""
+            snap_token = AXSnapshot.build("cdp", [])
+            if token_tab_id:
+                tok_deadline = time.monotonic() + 2.0
+                while time.monotonic() < tok_deadline:
+                    snap_token = mgr.snapshot(token_tab_id)
+                    for sn in snap_token.find(role="status", interactive_only=False):
+                        m = re.search(r"TOKEN:([A-Z0-9-]+)", sn.value or sn.name or "")
+                        if m:
+                            extracted_code = m.group(1)
+                            break
+                    if extracted_code:
+                        break
+                    time.sleep(0.06)
+                checks["cross_tab_refs_disjoint_portal_vs_token"] = (
+                    bool(snap_portal.by_ref)
+                    and bool(snap_token.by_ref)
+                    and not (set(snap_portal.by_ref) & set(snap_token.by_ref))
+                    and snap_portal.meta.get("target_id") != snap_token.meta.get("target_id")
+                )
+            else:
+                checks["cross_tab_refs_disjoint_portal_vs_token"] = False
+            checks["extracted_dynamic_token_via_ax"] = bool(extracted_code) and extracted_code != "MISSING"
+            metrics["extracted_code"] = extracted_code
+
+            # Step 2: Return to opener Tab 1 (closing token tab), fill Workspace ID + Token via type_ref
+            returned_sess = mgr.return_to_opener(close_current=True, activate=True)
+            token_tab_id = None  # closed by return_to_opener
+            checks["returned_to_opener_from_token_tab"] = (
+                returned_sess is not None and mgr.active_target_id == opener_tab.id
+            )
+
+            snap_portal2 = mgr.snapshot(opener_tab.id)
+            ws_hits_initial = snap_portal.find(role="textbox", name_contains="Workspace ID")
+            ws_hits = snap_portal2.find(role="textbox", name_contains="Workspace ID")
+            code_hits = snap_portal2.find(role="textbox", name_contains="Verification code")
+            checks["opener_refs_stable_after_cross_tab_roundtrip"] = (
+                bool(ws_hits_initial) and bool(ws_hits) and ws_hits_initial[0].ref == ws_hits[0].ref
+            )
+            if ws_hits and code_hits and extracted_code:
+                type_ref(returned_sess, snap_portal2, ws_hits[0].ref, "ws-prod-42")
+                type_ref(returned_sess, snap_portal2, code_hits[0].ref, extracted_code)
+                time.sleep(0.1)
+
+            # Step 3: Click "Launch SSO Approval" -> window.open() + HTTP 302 + client-side JS location.replace -> consent popup
+            snap_portal3 = mgr.snapshot(opener_tab.id)
+            launch_hits = [
+                n for n in snap_portal3.find(role="button", name_contains="Launch SSO Approval")
+                if n.enabled
+            ]
+            checks["launch_sso_button_enabled"] = bool(launch_hits)
+            handoff2: dict[str, Any] = {}
+            if launch_hits:
+                handoff2 = mgr.click_and_handoff(
+                    launch_hits[0].ref,
+                    snap_portal3,
+                    expect_new_tab=True,
+                    wait_new_tab_s=4.0,
+                    settle_ms=180.0,
+                )
+            opened2 = handoff2.get("opened_tab") or {}
+            sso_tab_id = opened2.get("target_id")
+            checks["window_open_popup_redirected"] = bool(
+                sso_tab_id
+                and sso_tab_id != opener_tab.id
+                and "/hard/multitab-sso-consent" in str(opened2.get("url") or "")
+                and "ws-prod-42" in str(opened2.get("url") or "")
+            )
+
+            # Step 4: Inspect popup AX tree (disjoint refs), check consent box, click visible enabled Grant Access (not off-screen decoy!)
+            snap_sso = mgr.snapshot(sso_tab_id) if sso_tab_id else AXSnapshot.build("cdp", [])
+            if sso_tab_id:
+                checks["cross_tab_refs_disjoint_portal_vs_popup"] = (
+                    bool(snap_sso.by_ref)
+                    and not (set(snap_portal3.by_ref) & set(snap_sso.by_ref))
+                    and snap_sso.meta.get("target_id") == sso_tab_id
+                )
+                sso_sess = mgr.current_session()
+                agree_hits = snap_sso.find(role="checkbox", name_contains="Approve workspace delegation")
+                if agree_hits:
+                    click_ref(sso_sess, snap_sso, agree_hits[0].ref)
+                    time.sleep(0.1)
+                snap_sso2 = mgr.snapshot(sso_tab_id)
+                grant_hits = [
+                    n for n in snap_sso2.find(role="button", name_contains="Grant Access")
+                    if n.bbox and n.bbox[0] >= 0 and n.bbox[2] > 0 and n.enabled
+                ]
+                checks["popup_resolved_visible_enabled_grant"] = bool(grant_hits)
+                if grant_hits:
+                    grant_res = mgr.click_and_handoff(
+                        grant_hits[0].ref,
+                        snap_sso2,
+                        expect_new_tab=False,
+                        wait_new_tab_s=0.15,
+                    )
+                    if grant_res.get("tab_closed"):
+                        close_res = {
+                            "closed": True,
+                            "returned_to_opener": bool(grant_res.get("returned_to_opener")),
+                            "active_target_id": grant_res.get("active_target_id"),
+                        }
+                    else:
+                        close_res = mgr.wait_for_tab_close(sso_tab_id, timeout_s=3.5, return_to_opener=True)
+                    sso_tab_id = None if close_res.get("closed") else sso_tab_id
+                    checks["popup_self_closed_and_returned_to_opener"] = bool(
+                        close_res.get("closed")
+                        and close_res.get("returned_to_opener")
+                        and mgr.active_target_id == opener_tab.id
+                    )
+                else:
+                    checks["popup_self_closed_and_returned_to_opener"] = False
+            else:
+                checks["cross_tab_refs_disjoint_portal_vs_popup"] = False
+                checks["popup_resolved_visible_enabled_grant"] = False
+                checks["popup_self_closed_and_returned_to_opener"] = False
+
+            # Step 5: Back on opener Tab 1 -> wait briefly for postMessage -> Finalize Workspace Session + verify!
+            time.sleep(0.15)
+            portal_sess = mgr.switch_to(opener_tab.id, activate=True)
+            before_img = _capture_pil(portal_sess)
+            snap_before_fin = mgr.snapshot(opener_tab.id)
+            fin_hits = [
+                n for n in snap_before_fin.find(role="button", name_contains="Finalize Workspace Session")
+                if n.enabled
+            ]
+            checks["opener_received_postmessage_and_enabled_finalize"] = bool(fin_hits)
+            if fin_hits:
+                click_ref(portal_sess, snap_before_fin, fin_hits[0].ref)
+                time.sleep(0.15)
+            after_img = _capture_pil(portal_sess)
+            snap_after_fin = mgr.snapshot(opener_tab.id)
+            fin_diff = snap_before_fin.diff(snap_after_fin)
+
+            verifier_ok = bool(fin_diff.get("ax_changed"))
+            verifier_reason = "ax_diff_changed"
+            if live or resolve_gemini_decisions_key():
+                verifier = ActionVerifier()
+                vres = verifier.verify(
+                    before_img=before_img,
+                    after_img=after_img,
+                    action_desc="click Finalize Workspace Session on portal tab",
+                    expected_effect=f"Session activated for ws-prod-42 ({extracted_code}) appears",
+                    before_ax_summary=snap_before_fin.to_compact_text(),
+                    after_ax_summary=snap_after_fin.to_compact_text(),
+                )
+                verifier_ok = bool(vres.succeeded)
+                verifier_reason = vres.reason
+                metrics["verifier_pixel_delta"] = round(vres.pixel_delta, 4)
+
+            final_session = _read_audit(opener_tab, "/hard/multitab-portal", "final_session")
+            decoy_clicked = _read_audit(opener_tab, "/hard/multitab-sso-consent", "decoy_clicked")
+            checks["popup_decoy_never_clicked"] = decoy_clicked is None
+            checks["final_session_exact"] = (
+                isinstance(final_session, dict)
+                and final_session.get("ws") == "ws-prod-42"
+                and final_session.get("code") == "PILOT-7391-QK"
+                and final_session.get("sso_granted") is True
+                and final_session.get("finalized") is True
+            )
+            checks["final_action_verified"] = verifier_ok
+            metrics.update(
+                redirect_visits={
+                    k: srv.visits.get(k, 0)
+                    for k in (
+                        "/hard/multitab-token-bounce",
+                        "/hard/multitab-token-hop2",
+                        "/hard/multitab-sso-bounce",
+                        "/hard/multitab-sso-js-hop",
+                    )
+                },
+                final_session=final_session,
+                verifier_reason=verifier_reason,
+                ax_diff_changes=fin_diff.get("total_changes"),
+            )
+            checks["all_302_redirects_traversed"] = all(v >= 1 for v in metrics["redirect_visits"].values())
+
+            # Clean up any leftover secondary tabs before exiting
+            for tid in (token_tab_id, sso_tab_id):
+                if tid:
+                    with suppress(Exception):
+                        mgr.close_tab(tid)
+
+        passed, score = _grade_checks(checks)
+        return HardTaskResult(
+            "hard_multitab_popup_redirect_handoff", "multitab_handoff",
+            ["CDPTabManager", "CDPAXExtractor", "click_ref", "type_ref", "ActionVerifier"],
+            passed, score, round((time.perf_counter() - t0) * 1000, 1), checks, metrics,
+            live_models_used=bool(live and resolve_gemini_decisions_key()),
+        )
+    except Exception as exc:
+        return HardTaskResult(
+            "hard_multitab_popup_redirect_handoff", "multitab_handoff",
+            ["CDPTabManager", "CDPAXExtractor", "ActionVerifier"],
+            False, 0.0, round((time.perf_counter() - t0) * 1000, 1), checks, metrics,
+            error=f"{type(exc).__name__}: {exc}",
+        )
+    finally:
+        opener_tab.close()
+
+
+# ---------------------------------------------------------------------------
 # Ledger & Runner
 # ---------------------------------------------------------------------------
 
@@ -2354,6 +2749,7 @@ def run_hard_suite(
             ("hard_live_excalidraw_human_coop", lambda: task_hard_live_excalidraw_human_coop(root, live)),
             ("hard_nested_shadow_iframe_chaos", lambda: task_hard_nested_shadow_iframe_chaos(browser, srv, live)),
             ("hard_vision_toolbar_closed_loop", lambda: task_hard_vision_toolbar_closed_loop(browser, srv, live)),
+            ("hard_multitab_popup_redirect_handoff", lambda: task_hard_multitab_popup_redirect_handoff(browser, srv, live)),
         ]
 
         for tid, fn in plan:
