@@ -19,6 +19,7 @@ import argparse
 import base64
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -37,7 +38,7 @@ from statistics import mean
 from typing import Any, Callable, Iterator
 from urllib.request import ProxyHandler, Request, build_opener
 
-from PIL import Image
+from PIL import Image, ImageStat
 
 from omarchy_pilot.action_guard import ActionGuard
 from omarchy_pilot.action_verifier import ActionVerifier
@@ -1281,6 +1282,199 @@ def _build_hard_pages() -> dict[str, str]:
         """,
     )
 
+    # 16. E5: Small/Low-Contrast/Dark-Mode 24x24 Canvas Icon Studio (ZERO DOM children in <canvas>!)
+    e5_dark_canvas_icons = (
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+        "<title>Dark Vector Studio</title>"
+        "<style>"
+        "html,body{margin:0;padding:0;background:#0e1117;color:#8b949e;font:13px system-ui,sans-serif;overflow:hidden;}"
+        ".shell{display:flex;flex-direction:column;width:1280px;height:760px;}"
+        ".topbar{height:40px;background:#141821;border-bottom:1px solid #222938;display:flex;align-items:center;padding:0 14px;gap:14px;}"
+        ".topbar button{background:#1c2230;color:#8b949e;border:1px solid #2a3345;border-radius:4px;padding:4px 10px;font-size:12px;}"
+        "canvas{display:block;width:1280px;height:720px;}"
+        "</style></head><body>"
+        "<div class='shell'>"
+        "  <div class='topbar'>"
+        "    <span style='color:#9aa7bd;font-weight:600'>Obsidian CAD</span>"
+        "    <button id='dom_save'>Save Project</button>"
+        "    <button id='dom_help'>Help</button>"
+        "    <span id='dom_status' style='margin-left:auto;color:#6c7991'>Ready</span>"
+        "  </div>"
+        "  <canvas id='studio' width='1280' height='720' aria-label='Dark vector studio canvas'></canvas>"
+        "</div>"
+        "<script>" + _AUDIT_JS + """
+        document.getElementById('dom_save').addEventListener('click', ev => {
+          if (!ev.isTrusted) return;
+          document.getElementById('dom_status').textContent = 'Project Saved';
+          emit('dom_saved', true);
+        });
+        document.getElementById('dom_help').addEventListener('click', ev => {
+          if (!ev.isTrusted) return;
+          emit('dom_help_clicked', true);
+        });
+
+        const canvas = document.getElementById('studio');
+        const ctx = canvas.getContext('2d');
+        const G = {
+          cursor: (c,x,y)=>{ c.beginPath(); c.moveTo(x+7,y+5); c.lineTo(x+7,y+18); c.lineTo(x+11,y+14); c.lineTo(x+16,y+19); c.lineTo(x+17,y+17); c.lineTo(x+13,y+13); c.lineTo(x+17,y+13); c.closePath(); c.stroke(); },
+          rect: (c,x,y)=>{ c.strokeRect(x+5,y+6,14,12); },
+          circle: (c,x,y)=>{ c.beginPath(); c.arc(x+12,y+12,6.5,0,Math.PI*2); c.stroke(); },
+          line: (c,x,y)=>{ c.beginPath(); c.moveTo(x+6,y+18); c.lineTo(x+18,y+6); c.stroke(); },
+          pencil: (c,x,y)=>{ c.beginPath(); c.moveTo(x+6,y+18); c.lineTo(x+9,y+17); c.lineTo(x+18,y+8); c.lineTo(x+16,y+6); c.lineTo(x+7,y+15); c.closePath(); c.stroke(); },
+          scissors: (c,x,y)=>{ c.beginPath(); c.arc(x+8,y+8,2.5,0,Math.PI*2); c.stroke(); c.beginPath(); c.arc(x+8,y+16,2.5,0,Math.PI*2); c.stroke(); c.beginPath(); c.moveTo(x+10,y+9.5); c.lineTo(x+18,y+16); c.moveTo(x+10,y+14.5); c.lineTo(x+18,y+8); c.stroke(); },
+          magnet: (c,x,y)=>{ c.beginPath(); c.arc(x+12,y+13,5.5,0,Math.PI); c.moveTo(x+6.5,y+13); c.lineTo(x+6.5,y+6); c.moveTo(x+17.5,y+13); c.lineTo(x+17.5,y+6); c.stroke(); },
+          lock: (c,x,y)=>{ c.strokeRect(x+7,y+11,10,8); c.beginPath(); c.arc(x+12,y+11,3.5,Math.PI,0); c.stroke(); },
+          trash: (c,x,y)=>{ c.beginPath(); c.moveTo(x+6,y+8); c.lineTo(x+18,y+8); c.moveTo(x+9,y+8); c.lineTo(x+9,y+6); c.lineTo(x+15,y+6); c.lineTo(x+15,y+8); c.stroke(); c.strokeRect(x+8,y+8,8,11); },
+          gear: (c,x,y)=>{ c.beginPath(); c.arc(x+12,y+12,3.2,0,Math.PI*2); c.stroke(); for(let a=0;a<8;a++){const r=a*Math.PI/4; c.beginPath(); c.moveTo(x+12+Math.cos(r)*4.8,y+12+Math.sin(r)*4.8); c.lineTo(x+12+Math.cos(r)*7.2,y+12+Math.sin(r)*7.2); c.stroke();} },
+          eye: (c,x,y)=>{ c.beginPath(); c.moveTo(x+4,y+12); c.quadraticCurveTo(x+12,y+5,x+20,y+12); c.quadraticCurveTo(x+12,y+19,x+4,y+12); c.stroke(); c.beginPath(); c.arc(x+12,y+12,2.2,0,Math.PI*2); c.fill(); },
+          star: (c,x,y)=>{ c.beginPath(); for(let i=0;i<10;i++){const r=i%2?3.2:7.2; const a=-Math.PI/2+i*Math.PI/5; const px=x+12+Math.cos(a)*r, py=y+12+Math.sin(a)*r; i?c.lineTo(px,py):c.moveTo(px,py);} c.closePath(); c.stroke(); },
+          zoom_in: (c,x,y)=>{ c.beginPath(); c.arc(x+10.5,y+10.5,5,0,Math.PI*2); c.moveTo(x+14.5,y+14.5); c.lineTo(x+19,y+19); c.moveTo(x+8,y+10.5); c.lineTo(x+13,y+10.5); c.moveTo(x+10.5,y+8); c.lineTo(x+10.5,y+13); c.stroke(); },
+          zoom_out: (c,x,y)=>{ c.beginPath(); c.arc(x+10.5,y+10.5,5,0,Math.PI*2); c.moveTo(x+14.5,y+14.5); c.lineTo(x+19,y+19); c.moveTo(x+8,y+10.5); c.lineTo(x+13,y+10.5); c.stroke(); },
+          download: (c,x,y)=>{ c.beginPath(); c.moveTo(x+12,y+5); c.lineTo(x+12,y+15); c.moveTo(x+8.5,y+11.5); c.lineTo(x+12,y+15); c.lineTo(x+15.5,y+11.5); c.moveTo(x+6,y+18); c.lineTo(x+18,y+18); c.stroke(); },
+          play: (c,x,y)=>{ c.beginPath(); c.moveTo(x+8,y+6); c.lineTo(x+18,y+12); c.lineTo(x+8,y+18); c.closePath(); c.stroke(); },
+          plus: (c,x,y)=>{ c.beginPath(); c.moveTo(x+12,y+6); c.lineTo(x+12,y+18); c.moveTo(x+6,y+12); c.lineTo(x+18,y+12); c.stroke(); },
+          close_x: (c,x,y)=>{ c.beginPath(); c.moveTo(x+7,y+7); c.lineTo(x+17,y+17); c.moveTo(x+17,y+7); c.lineTo(x+7,y+17); c.stroke(); },
+        };
+
+        const ICON_DEFS = [];
+        const leftList = ['cursor','rect','circle','line','pencil','scissors','magnet','lock','eye','star','gear','trash'];
+        leftList.forEach((name, i) => ICON_DEFS.push({id: 'rail_' + name, x: 16, y: 22 + i * 30, w: 24, h: 24, glyph: name, stroke: '#4d5b73', bg: '#171d29', border: '#222b3c'}));
+        const layers = ['Grid Layer', 'API Nodes', 'Labels'];
+        layers.forEach((lname, i) => {
+          const ry = 60 + i * 44;
+          ICON_DEFS.push({id: `layer_${i}_eye`, x: 1166, y: ry + 5, w: 24, h: 24, glyph: 'eye', stroke: '#54637d', bg: '#161c28', border: '#252f42'});
+          ICON_DEFS.push({id: `layer_${i}_lock`, x: 1194, y: ry + 5, w: 24, h: 24, glyph: 'lock', stroke: '#54637d', bg: '#161c28', border: '#252f42'});
+          ICON_DEFS.push({id: `layer_${i}_trash`, x: 1222, y: ry + 5, w: 24, h: 24, glyph: 'trash', stroke: '#54637d', bg: '#161c28', border: '#252f42'});
+        });
+        ICON_DEFS.push({id: 'card_shard_gear', x: 682, y: 146, w: 24, h: 24, glyph: 'gear', stroke: '#47556e', bg: '#171d2b', border: '#222c40'});
+        ICON_DEFS.push({id: 'card_shard_close', x: 710, y: 146, w: 24, h: 24, glyph: 'close_x', stroke: '#47556e', bg: '#171d2b', border: '#222c40'});
+        const botList = ['zoom_out', 'zoom_in', 'magnet', 'play', 'download', 'plus', 'gear'];
+        botList.forEach((name, i) => ICON_DEFS.push({id: 'bot_' + name, x: 396 + i * 44, y: 641, w: 24, h: 24, glyph: name, stroke: '#4d5c75', bg: '#181f2d', border: '#242f42'}));
+
+        const activated = new Set();
+        const clickedLog = [];
+        const missedLog = [];
+
+        function drawStudio() {
+          ctx.fillStyle = '#11151d';
+          ctx.fillRect(0, 0, 1280, 720);
+          ctx.strokeStyle = '#181e2a';
+          ctx.lineWidth = 1;
+          for (let x = 0; x < 1280; x += 32) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, 720); ctx.stroke(); }
+          for (let y = 0; y < 720; y += 32) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(1280, y); ctx.stroke(); }
+
+          // Left rail frame
+          ctx.fillStyle = '#161b25';
+          ctx.fillRect(10, 14, 36, 384);
+          ctx.strokeStyle = '#252d3d';
+          ctx.strokeRect(10, 14, 36, 384);
+
+          // Right inspector frame
+          ctx.fillStyle = '#151a24';
+          ctx.fillRect(1000, 16, 264, 520);
+          ctx.strokeStyle = '#232c3d';
+          ctx.strokeRect(1000, 16, 264, 520);
+          ctx.fillStyle = '#6c7991';
+          ctx.font = '600 12px system-ui';
+          ctx.fillText('LAYERS', 1016, 40);
+          ctx.fillText('PROPERTIES', 1016, 250);
+          layers.forEach((lname, i) => {
+            const ry = 60 + i * 44;
+            ctx.fillStyle = '#19202c';
+            ctx.fillRect(1012, ry, 240, 34);
+            ctx.strokeStyle = '#242e40';
+            ctx.strokeRect(1012, ry, 240, 34);
+            ctx.fillStyle = '#7c8ba6';
+            ctx.font = '500 12px system-ui';
+            ctx.fillText(lname, 1022, ry + 21);
+          });
+
+          // Center artboard & dark cards
+          ctx.fillStyle = '#141923';
+          ctx.fillRect(140, 50, 760, 540);
+          ctx.strokeStyle = '#263042';
+          ctx.strokeRect(140, 50, 760, 540);
+          const cards = [
+            {title: 'Ingest Pipeline', x: 200, y: 120, w: 220, h: 120},
+            {title: 'Shard Router',    x: 520, y: 140, w: 220, h: 120},
+            {title: 'Vector Index',    x: 340, y: 340, w: 240, h: 120},
+          ];
+          for (const c of cards) {
+            ctx.fillStyle = '#1a2130';
+            ctx.fillRect(c.x, c.y, c.w, c.h);
+            ctx.strokeStyle = '#2f3b52';
+            ctx.strokeRect(c.x, c.y, c.w, c.h);
+            ctx.fillStyle = '#7b8aa6';
+            ctx.font = '600 13px system-ui';
+            ctx.fillText(c.title, c.x + 12, c.y + 24);
+          }
+
+          // Bottom toolbar frame
+          ctx.fillStyle = '#161b25';
+          ctx.fillRect(380, 634, 340, 38);
+          ctx.strokeStyle = '#252e40';
+          ctx.strokeRect(380, 634, 340, 38);
+
+          // Draw every 24x24 icon
+          for (const ic of ICON_DEFS) {
+            const on = activated.has(ic.id);
+            ctx.save();
+            ctx.fillStyle = on ? '#1d3557' : ic.bg;
+            ctx.fillRect(ic.x, ic.y, ic.w, ic.h);
+            ctx.strokeStyle = on ? '#38bdf8' : ic.border;
+            ctx.lineWidth = on ? 1.8 : 1;
+            ctx.strokeRect(ic.x + 0.5, ic.y + 0.5, ic.w - 1, ic.h - 1);
+            ctx.strokeStyle = on ? '#e0f2fe' : ic.stroke;
+            ctx.fillStyle = on ? '#e0f2fe' : ic.stroke;
+            ctx.lineWidth = 1.6;
+            ctx.lineCap = 'round';
+            ctx.lineJoin = 'round';
+            G[ic.glyph](ctx, ic.x, ic.y);
+            ctx.restore();
+          }
+
+          // Visible canvas status banner once icons are activated (verifiable by ActionVerifier)
+          if (activated.size > 0) {
+            ctx.fillStyle = '#18263b';
+            ctx.fillRect(1012, 272, 240, 120);
+            ctx.strokeStyle = '#38bdf8';
+            ctx.lineWidth = 1.5;
+            ctx.strokeRect(1012, 272, 240, 120);
+            ctx.fillStyle = '#bae6fd';
+            ctx.font = '600 13px system-ui';
+            ctx.fillText(`Active Tools (${activated.size})`, 1024, 294);
+            ctx.font = '500 12px monospace';
+            let row = 0;
+            for (const id of activated) {
+              ctx.fillText('• ' + id, 1024, 314 + row * 16);
+              row += 1;
+            }
+          }
+        }
+
+        canvas.addEventListener('pointerdown', ev => {
+          if (!ev.isTrusted) return;
+          const ox = ev.offsetX, oy = ev.offsetY;
+          const hit = ICON_DEFS.find(ic => ox >= ic.x && ox <= ic.x + ic.w && oy >= ic.y && oy <= ic.y + ic.h);
+          if (hit) {
+            activated.add(hit.id);
+            clickedLog.push({id: hit.id, ox: Math.round(ox), oy: Math.round(oy)});
+            emit('clicked_icons', clickedLog);
+            emit('activated_ids', Array.from(activated));
+          } else {
+            missedLog.push({ox: Math.round(ox), oy: Math.round(oy)});
+            emit('missed_clicks', missedLog);
+          }
+          drawStudio();
+        });
+
+        drawStudio();
+        window.__E5_ICONS = ICON_DEFS.map(ic => ({
+          id: ic.id, x: ic.x, y: ic.y + 40, w: ic.w, h: ic.h, cx: ic.x + 12, cy: ic.y + 12 + 40
+        }));
+        </script></body></html>"""
+    )
+
     return {
         "/hard/terms-frame": iframe_terms,
         "/hard/checkout": shadow_checkout,
@@ -1309,6 +1503,7 @@ def _build_hard_pages() -> dict[str, str]:
         "/wiki/Schrödinger_equation": e3_wiki_schrodinger,
         "/hard/wiki-external-trap": e3_wiki_external_trap,
         "/hard/mutation-storm": e4_mutation_storm,
+        "/hard/dark-canvas-icons": e5_dark_canvas_icons,
     }
 
 
@@ -3593,6 +3788,294 @@ def task_hard_spa_mutation_storm_resilience(
 
 
 # ---------------------------------------------------------------------------
+# Task 18 (E5): Small/Low-Contrast/Dark-Mode 24x24 Canvas Target Grounding
+#               with Automatic 2x Crop-and-Refocus Loupe Retry + HybridGrounder
+# ---------------------------------------------------------------------------
+
+def task_hard_dark_canvas_small_icon_grounding(browser: Chromium, srv: _HardFixtureServer, live: bool) -> HardTaskResult:
+    t0 = time.perf_counter()
+    checks: dict[str, bool] = {}
+    metrics: dict[str, Any] = {}
+    live_used = False
+    tab = browser.new_tab()
+    try:
+        _nav_and_wait(tab, f"{srv.origin}/hard/dark-canvas-icons")
+        extractor = CDPAXExtractor()
+        snap = extractor.extract(tab)
+        img0 = _capture_pil(tab)
+        w, h = img0.size
+        mean_lum = float(ImageStat.Stat(img0.convert("L")).mean[0])
+
+        icons_list = tab.eval_js("window.__E5_ICONS") or []
+        icons = {ic["id"]: ic for ic in icons_list}
+        targets: list[tuple[str, str]] = [
+            ("rail_scissors", "the small 24x24 scissors icon on the Dark vector studio canvas"),
+            ("rail_magnet", "the small 24x24 horseshoe magnet icon button in the left vertical toolbar"),
+            ("rail_star", "the small 24x24 five-pointed star icon button in the left vertical toolbar"),
+            ("card_shard_gear", "the small gear settings icon in the top-right corner of the 'Shard Router' card"),
+            ("bot_zoom_out", "the small magnifying glass with minus sign icon button in the bottom floating toolbar"),
+        ]
+        all_24x24 = all(icons.get(tid, {}).get("w") == 24 and icons.get(tid, {}).get("h") == 24 for tid, _ in targets)
+        checks["dark_mode_low_contrast_24x24_verified"] = bool(mean_lum < 45.0 and all_24x24 and len(icons) >= 25)
+
+        if live:
+            key = resolve_openrouter_key()
+            if not key:
+                raise RuntimeError("OPENROUTER_API_KEY unavailable")
+            backend = OpenRouterHybridBackend(api_key=key)
+            live_used = True
+            offline_ctx = None
+        else:
+            # Deterministic offline transport exercising the real OpenRouterHybridBackend 2x loupe
+            # crop/upscale/coordinate-remapping pipeline against real headless Chromium frames.
+            from unittest.mock import patch as _patch
+            from omarchy_pilot import decisions as _decisions_mod
+
+            backend = OpenRouterHybridBackend(api_key="offline-stub")
+            call_state: dict[str, int] = {}
+
+            def _offline_post_json(url: str, api_key: str, payload: dict[str, Any], **kwargs: Any) -> tuple[dict[str, Any], float]:
+                desc = str(payload["questions"]["target"]["instructions"])
+                durl = str(payload["state"][0]["image_url"]["url"])
+                raw_bytes = base64.b64decode(durl.split(",", 1)[1])
+                sent_im = Image.open(io.BytesIO(raw_bytes))
+                # Verify backend obeys the jev-latest minimum dimension floor on loupe crops!
+                if sent_im.width < 480 or sent_im.height < 300:
+                    raise RuntimeError("HTTP 400 Invalid image dimensions")
+                if "fire extinguisher" in desc.lower():
+                    return (
+                        {"model": "stub/jev", "usage": {"cost": 0.0}, "answers": {"target": {"box": {"left": 0.02, "top": 0.02, "right": 0.06, "bottom": 0.06}, "confidence": 0.05}}},
+                        4.0,
+                    )
+                matched_id = next((tid for tid, q in targets if q == desc), "")
+                gt = icons[matched_id]
+                pass_n = call_state.get(desc, 0) + 1
+                call_state[desc] = pass_n
+                if pass_n == 1 or (sent_im.size == img0.size and pass_n == 2 and call_state.get("__in_baseline")):
+                    # Coarse Pass-1 hit: noisy 22px offset + low conf (0.31) on rail_magnet, marginal on others
+                    off_x, off_y = (18.0, 22.0) if matched_id == "rail_magnet" else (15.0, -9.0)
+                    c1 = 0.31 if matched_id == "rail_magnet" else 0.72
+                    l1 = max(0.0, (gt["cx"] + off_x - 16) / w)
+                    t1 = max(0.0, (gt["cy"] + off_y - 16) / h)
+                    r1 = min(1.0, (gt["cx"] + off_x + 16) / w)
+                    b1 = min(1.0, (gt["cy"] + off_y + 16) / h)
+                    return (
+                        {"model": "stub/jev", "usage": {"cost": 0.0}, "answers": {"target": {"box": {"left": l1, "top": t1, "right": r1, "bottom": b1}, "confidence": c1}}},
+                        5.0,
+                    )
+                # Pass 2 on 2x loupe crop: compute exact ground-truth normalized position inside crop
+                # Recover the crop rectangle by correlating with prepare_loupe_crop math on the Pass-1 box
+                off_x, off_y = (18.0, 22.0) if matched_id == "rail_magnet" else (15.0, -9.0)
+                c1 = 0.31 if matched_id == "rail_magnet" else 0.72
+                p1_box = (
+                    max(0.0, (gt["cx"] + off_x - 16) / w),
+                    max(0.0, (gt["cy"] + off_y - 16) / h),
+                    min(1.0, (gt["cx"] + off_x + 16) / w),
+                    min(1.0, (gt["cy"] + off_y + 16) / h),
+                )
+                z = 2.0 if c1 < 0.45 else 2.6
+                _, (x0, y0, x1, y1), _ = _decisions_mod.prepare_loupe_crop(img0, p1_box, zoom=z)
+                cw_p, ch_p = max(1, x1 - x0), max(1, y1 - y0)
+                l2 = max(0.0, min(1.0, (gt["x"] - x0) / cw_p))
+                t2 = max(0.0, min(1.0, (gt["y"] - y0) / ch_p))
+                r2 = max(l2 + 0.01, min(1.0, (gt["x"] + gt["w"] - x0) / cw_p))
+                b2 = max(t2 + 0.01, min(1.0, (gt["y"] + gt["h"] - y0) / ch_p))
+                c2 = 0.62 if matched_id == "rail_magnet" else 0.86
+                return (
+                    {"model": "stub/jev", "usage": {"cost": 0.0}, "answers": {"target": {"box": {"left": l2, "top": t2, "right": r2, "bottom": b2}, "confidence": c2}}},
+                    5.0,
+                )
+
+            offline_ctx = _patch.object(_decisions_mod, "_post_json", side_effect=_offline_post_json)
+
+        with ExitStack() as run_stack:
+            if offline_ctx is not None:
+                run_stack.enter_context(offline_ctx)
+
+            capture_calls = 0
+
+            def _capture(_snap: AXSnapshot | None = None) -> Image.Image:
+                nonlocal capture_calls
+                capture_calls += 1
+                return _capture_pil(tab)
+
+            grounder = HybridGrounder.from_vision_backend(
+                backend,
+                _capture,
+                vision_cutoff=0.45,
+                loupe_retry=True,
+                loupe_zoom=2.0,
+            )
+
+            # 1. DOM button MUST resolve via AX with ZERO vision captures!
+            g_dom = grounder.ground("Save Project button", snap)
+            dom_vision_calls = capture_calls
+            if g_dom.found and g_dom.ref:
+                click_ref(tab, snap, g_dom.ref)
+                time.sleep(0.08)
+            dom_saved = _read_audit(tab, "/hard/dark-canvas-icons", "dom_saved")
+            checks["ax_hit_dom_save_without_vision"] = bool(
+                g_dom.found and g_dom.source == "ax" and dom_vision_calls == 0 and dom_saved is True
+            )
+
+            # 2. A/B Baseline on initial frame WITHOUT loupe retry (cutoff=0.45)
+            noloupe_hits = 0
+            noloupe_errs: list[float] = []
+            noloupe_details: dict[str, Any] = {}
+            if not live:
+                call_state.clear()
+                call_state["__in_baseline"] = 1
+            for tid, desc in targets:
+                gt = icons[tid]
+                b0 = backend.locate_box(img0, desc, cutoff=0.45, loupe_retry=False)
+                if b0.found:
+                    cx0, cy0 = b0.center_px(w, h)
+                    err0 = round(math.hypot(cx0 - gt["cx"], cy0 - gt["cy"]), 2)
+                    hit0 = bool(gt["x"] <= cx0 <= gt["x"] + gt["w"] and gt["y"] <= cy0 <= gt["y"] + gt["h"])
+                else:
+                    cx0, cy0, err0, hit0 = 0, 0, 999.0, False
+                noloupe_hits += int(hit0)
+                noloupe_errs.append(err0)
+                noloupe_details[tid] = {"found": b0.found, "conf": round(b0.confidence, 3), "err_px": err0, "hit": hit0}
+            if not live:
+                call_state.clear()
+
+            # 3. Full HybridGrounder + 2x Loupe Refocus + Real Trusted CDP Clicks on all 5 24x24 icons!
+            def _click_xy(x: float, y: float) -> None:
+                tab.call_method("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+                tab.call_method("Input.dispatchMouseEvent", {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1})
+                tab.call_method("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1})
+
+            loupe_hits = 0
+            loupe_used_count = 0
+            loupe_rescued_count = 0
+            loupe_errs: list[float] = []
+            loupe_details: dict[str, Any] = {}
+            canvas_hijack_avoided = False
+
+            for tid, desc in targets:
+                gt = icons[tid]
+                g = grounder.ground(desc, snap)
+                if tid == "rail_scissors":
+                    canvas_hijack_avoided = bool(g.found and g.source == "vision")
+                used = bool(g.meta.get("loupe_used"))
+                loupe_info = g.meta.get("loupe") if isinstance(g.meta.get("loupe"), dict) else {}
+                loupe_used_count += int(used)
+                loupe_rescued_count += int(bool(loupe_info.get("rescued")))
+                if g.found and g.center is not None:
+                    cx, cy = g.center
+                    err = round(math.hypot(cx - gt["cx"], cy - gt["cy"]), 2)
+                    hit = bool(gt["x"] <= cx <= gt["x"] + gt["w"] and gt["y"] <= cy <= gt["y"] + gt["h"])
+                    _click_xy(float(cx), float(cy))
+                    time.sleep(0.08)
+                else:
+                    cx, cy, err, hit = 0, 0, 999.0, False
+                loupe_hits += int(hit)
+                loupe_errs.append(err)
+                loupe_details[tid] = {
+                    "found": g.found,
+                    "source": g.source,
+                    "conf": round(g.score, 3),
+                    "center": [cx, cy],
+                    "gt": [gt["cx"], gt["cy"]],
+                    "err_px": err,
+                    "hit": hit,
+                    "loupe_used": used,
+                    "loupe": loupe_info,
+                }
+
+            # 4. Negative-control absent target MUST return found=False (zero hallucination)
+            g_absent = grounder.ground("the bright red fire extinguisher icon button", snap)
+
+            after_img = _capture_pil(tab)
+            activated_ids = _read_audit(tab, "/hard/dark-canvas-icons", "activated_ids") or []
+            missed_clicks = _read_audit(tab, "/hard/dark-canvas-icons", "missed_clicks") or []
+            target_ids = [tid for tid, _ in targets]
+
+            noloupe_med = sorted(noloupe_errs)[len(noloupe_errs) // 2]
+            loupe_med = sorted(loupe_errs)[len(loupe_errs) // 2]
+
+            checks["opaque_canvas_never_hijacked_ax"] = canvas_hijack_avoided
+            checks["loupe_triggered_on_small_dark_targets"] = loupe_used_count >= 4
+            checks["all_5_24x24_dark_icons_clicked_exact"] = (
+                set(target_ids).issubset(set(activated_ids)) and loupe_hits == len(targets)
+            )
+            checks["zero_misclicks_outside_24x24_hitboxes"] = len(missed_clicks) == 0 and len(activated_ids) == len(targets)
+            checks["loupe_improved_accuracy_over_single_pass"] = (
+                loupe_hits >= noloupe_hits and loupe_med < noloupe_med and loupe_med <= 8.0
+            )
+            checks["absent_target_rejected_without_hallucination"] = (not g_absent.found) and g_absent.source == "none"
+
+            # 5. Post-action verification (live ActionVerifier when --live, deterministic pixel delta offline)
+            if live and resolve_gemini_decisions_key():
+                verifier = ActionVerifier()
+                vres = verifier.verify(
+                    before_img=img0,
+                    after_img=after_img,
+                    action_desc="click five 24x24 dark-mode studio canvas tool icons",
+                    expected_effect="Clicked icons highlight in blue and Active Tools (5) panel appears on the dark canvas",
+                )
+                verifier_ok = bool(vres.succeeded)
+                metrics["verifier"] = {
+                    "succeeded": vres.succeeded,
+                    "confidence": round(vres.confidence, 3),
+                    "reason": vres.reason,
+                    "pixel_delta": round(vres.pixel_delta, 4),
+                }
+            else:
+                from omarchy_pilot.action_verifier import compute_region_pixel_delta
+
+                delta = compute_region_pixel_delta(img0, after_img)
+                verifier_ok = delta >= 0.002 and len(activated_ids) == len(targets)
+                metrics["verifier"] = {"offline_pixel_delta": round(delta, 5)}
+            checks["canvas_state_change_verified"] = verifier_ok
+
+            metrics.update(
+                viewport=[w, h],
+                mean_luminance=round(mean_lum, 1),
+                noloupe_hits=f"{noloupe_hits}/{len(targets)}",
+                loupe_hits=f"{loupe_hits}/{len(targets)}",
+                noloupe_median_err_px=noloupe_med,
+                loupe_median_err_px=loupe_med,
+                loupe_used_count=loupe_used_count,
+                loupe_rescued_count=loupe_rescued_count,
+                noloupe_details=noloupe_details,
+                loupe_details=loupe_details,
+                absent_conf=round(g_absent.score, 3),
+                activated_ids=activated_ids,
+                missed_clicks=missed_clicks,
+            )
+
+        passed, score = _grade_checks(checks)
+        return HardTaskResult(
+            "hard_dark_canvas_small_icon_grounding",
+            "vision_grounding",
+            ["HybridGrounder", "OpenRouterHybridBackend", "CDPAXExtractor", "ActionVerifier"],
+            passed,
+            score,
+            round((time.perf_counter() - t0) * 1000, 1),
+            checks,
+            metrics,
+            live_models_used=live_used,
+        )
+    except Exception as exc:
+        return HardTaskResult(
+            "hard_dark_canvas_small_icon_grounding",
+            "vision_grounding",
+            ["HybridGrounder", "OpenRouterHybridBackend", "CDPAXExtractor", "ActionVerifier"],
+            False,
+            0.0,
+            round((time.perf_counter() - t0) * 1000, 1),
+            checks,
+            metrics,
+            error=f"{type(exc).__name__}: {exc}",
+            live_models_used=live_used,
+        )
+    finally:
+        tab.close()
+
+
+# ---------------------------------------------------------------------------
 # Ledger & Runner
 # ---------------------------------------------------------------------------
 
@@ -3664,6 +4147,7 @@ def run_hard_suite(
             ("hard_dom_ax_svg_aria_injection_shield", lambda: task_hard_dom_ax_svg_aria_injection_shield(browser, srv, live)),
             ("hard_live_openweb_wikisurf_gauntlet", lambda: task_hard_live_openweb_wikisurf_gauntlet(browser, srv, root, live)),
             ("hard_spa_mutation_storm_resilience", lambda: task_hard_spa_mutation_storm_resilience(browser, srv, live)),
+            ("hard_dark_canvas_small_icon_grounding", lambda: task_hard_dark_canvas_small_icon_grounding(browser, srv, live)),
         ]
 
         for tid, fn in plan:

@@ -23,9 +23,16 @@ from omarchy_pilot.ax_tree import (
     CDPSession,
     CDPTabInfo,
     CDPTabManager,
+    HybridGrounder,
     click_ref,
     re_resolve_node,
     type_ref,
+)
+from omarchy_pilot.decisions import (
+    BoxResult,
+    OpenRouterHybridBackend,
+    map_loupe_box_to_full,
+    prepare_loupe_crop,
 )
 from omarchy_pilot.excalidraw_bridge import ExcalidrawLiveBridge, SlideNode, SlideSpec
 from omarchy_pilot.live_email_drafter import LiveEmailDrafter
@@ -1607,6 +1614,214 @@ def test_ax_tool_handler_preserves_quarantine_across_stale_ref_remount(tmp_path:
     assert sess.mouse_clicks == 0
 
 
+def test_loupe_crop_geometry_enforces_api_dimension_floor_and_exact_coord_roundtrip():
+    from PIL import Image
+
+    for size in [(1280, 773), (1920, 1080), (640, 480)]:
+        img = Image.new("RGB", size, (18, 22, 30))
+        w, h = size
+        # Test center, top-left corner, bottom-right corner, and ultra-skinny coarse boxes
+        cases = [
+            (0.49, 0.49, 0.51, 0.52),
+            (0.0, 0.0, 0.02, 0.03),
+            (0.97, 0.96, 1.0, 1.0),
+            (0.05, 0.20, 0.85, 0.23),  # skinny wide banner
+        ]
+        for box in cases:
+            zoomed, crop_rect, crop_norm = prepare_loupe_crop(img, box, zoom=2.0)
+            x0, y0, x1, y1 = crop_rect
+            assert 0 <= x0 < x1 <= w
+            assert 0 <= y0 < y1 <= h
+            assert zoomed.width >= 520 or w < 520
+            assert zoomed.height >= 340 or h < 340
+            assert zoomed.width <= 1280 and zoomed.height <= 960
+            # Verify safe aspect ratio (guards against jev-latest HTTP 400)
+            ratio = max(zoomed.width / max(1, zoomed.height), zoomed.height / max(1, zoomed.width))
+            assert ratio <= 2.35
+            assert crop_norm == pytest.approx((x0 / w, y0 / h, x1 / w, y1 / h))
+
+            # Exact round-trip check for a point inside the crop
+            tx, ty = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+            crop_box = (
+                (tx - 12 - x0) / (x1 - x0),
+                (ty - 12 - y0) / (y1 - y0),
+                (tx + 12 - x0) / (x1 - x0),
+                (ty + 12 - y0) / (y1 - y0),
+            )
+            mapped = map_loupe_box_to_full(crop_box, crop_rect, w, h)
+            cx_rt = ((mapped[0] + mapped[2]) / 2.0) * w
+            cy_rt = ((mapped[1] + mapped[3]) / 2.0) * h
+            assert cx_rt == pytest.approx(tx, abs=0.05)
+            assert cy_rt == pytest.approx(ty, abs=0.05)
+
+
+def test_openrouter_locate_box_loupe_rescues_low_conf_refines_small_and_guards_drift():
+    from PIL import Image
+    from omarchy_pilot import decisions as dec_mod
+
+    img = Image.new("RGB", (1280, 773), (17, 21, 29))
+    backend = OpenRouterHybridBackend(api_key="test-key")
+
+    def _resp(box, conf):
+        return (
+            {
+                "model": "typesafe/jev-test",
+                "usage": {"cost": 0.0001},
+                "answers": {"target": {"box": box, "confidence": conf}},
+            },
+            100.0,
+        )
+
+    # Case A: Low-confidence coarse hit (0.31 < cutoff=0.45) is RESCUED by 2x loupe (0.64 >= 0.45)
+    p1_box = {"left": 0.03, "top": 0.34, "right": 0.05, "bottom": 0.38}
+    _, (x0, y0, x1, y1), _ = prepare_loupe_crop(img, (0.03, 0.34, 0.05, 0.38), zoom=2.0)
+    # True 24x24 icon at (16..40, 242..266), center (28, 254)
+    p2_box = {
+        "left": (16 - x0) / (x1 - x0),
+        "top": (242 - y0) / (y1 - y0),
+        "right": (40 - x0) / (x1 - x0),
+        "bottom": (266 - y0) / (y1 - y0),
+    }
+    calls_a: list[dict] = []
+
+    def _post_a(url, key, payload, **kw):
+        calls_a.append(payload)
+        return _resp(p1_box, 0.31) if len(calls_a) == 1 else _resp(p2_box, 0.64)
+
+    with patch.object(dec_mod, "_post_json", side_effect=_post_a):
+        res_a = backend.locate_box(img, "magnet icon", cutoff=0.45, loupe_retry=True)
+    assert len(calls_a) == 2
+    assert res_a.found is True and res_a.loupe_used is True and res_a.loupe_passes == 1
+    assert res_a.raw["loupe"]["triggered_by"] == "low_confidence"
+    assert res_a.raw["loupe"]["rescued"] is True
+    assert res_a.confidence == pytest.approx(0.64)
+    assert res_a.center_px(1280, 773) == (28, 254)
+
+    # Case B: High-confidence normal-sized box (200x80px, conf=0.91) takes fast path with 0 loupe overhead
+    calls_b: list[dict] = []
+
+    def _post_b(url, key, payload, **kw):
+        calls_b.append(payload)
+        return _resp({"left": 0.2, "top": 0.3, "right": 0.36, "bottom": 0.41}, 0.91)
+
+    with patch.object(dec_mod, "_post_json", side_effect=_post_b):
+        res_b = backend.locate_box(img, "Auth Gateway", cutoff=0.55, loupe_retry=True)
+    assert len(calls_b) == 1
+    assert res_b.found is True and res_b.loupe_used is False and res_b.loupe_passes == 0
+
+    # Case C: Drift guard rejects a Pass-2 hallucination far outside Pass-1's neighborhood with lower conf
+    calls_c: list[dict] = []
+
+    def _post_c(url, key, payload, **kw):
+        calls_c.append(payload)
+        if len(calls_c) == 1:
+            return _resp({"left": 0.02, "top": 0.27, "right": 0.04, "bottom": 0.30}, 0.76)
+        return _resp({"left": 0.85, "top": 0.85, "right": 0.90, "bottom": 0.90}, 0.50)
+
+    with patch.object(dec_mod, "_post_json", side_effect=_post_c):
+        res_c = backend.locate_box(img, "scissors icon", cutoff=0.45, loupe_retry=True)
+    assert len(calls_c) == 2
+    assert res_c.found is True and res_c.loupe_used is True
+    assert res_c.raw["loupe"]["accepted"] is False
+    assert res_c.left == pytest.approx(0.02) and res_c.top == pytest.approx(0.27)
+
+    # Case D: Absent target (< loupe_min_coarse_conf) skips loupe cleanly; below-cutoff Pass 2 stays found=False
+    calls_d: list[dict] = []
+
+    def _post_d(url, key, payload, **kw):
+        calls_d.append(payload)
+        return _resp({"left": 0.1, "top": 0.1, "right": 0.2, "bottom": 0.2}, 0.05)
+
+    with patch.object(dec_mod, "_post_json", side_effect=_post_d):
+        res_d = backend.locate_box(img, "red fire extinguisher", cutoff=0.55, loupe_retry=True)
+    assert len(calls_d) == 1 and res_d.found is False and res_d.loupe_used is False
+
+    calls_e: list[dict] = []
+
+    def _post_e(url, key, payload, **kw):
+        calls_e.append(payload)
+        return _resp({"left": 0.1, "top": 0.1, "right": 0.14, "bottom": 0.14}, 0.25 if len(calls_e) == 1 else 0.30)
+
+    with patch.object(dec_mod, "_post_json", side_effect=_post_e):
+        res_e = backend.locate_box(img, "missing widget", cutoff=0.55, loupe_retry=True)
+    assert len(calls_e) == 2 and res_e.found is False and res_e.loupe_used is True
+
+
+def test_hybrid_grounder_opaque_canvas_disambiguation_hidpi_boxresult_and_canvas_roi_rescue():
+    from PIL import Image
+
+    snap = AXSnapshot.build(
+        "cdp",
+        [
+            AXNode(
+                ref="e1", backend="cdp", role="button", name="Save Project", value="",
+                states=["focusable"], bbox=(120, 8, 96, 26), window_title="Studio", app_name="chromium",
+                interactive=True, children_count=0, backend_node_id=10,
+            ),
+            AXNode(
+                ref="e2", backend="cdp", role="canvas", name="Dark vector studio canvas", value="",
+                states=[], bbox=(600, 100, 480, 360), window_title="Studio", app_name="chromium",
+                interactive=False, children_count=0, backend_node_id=11,
+            ),
+        ],
+        {"viewport": [1280, 773]},
+    )
+
+    # 2x HiDPI Retina screenshot (2560x1546) vs CSS viewport (1280x773)!
+    retina_img = Image.new("RGB", (2560, 1546), (17, 21, 29))
+
+    class _StubVisionBackend:
+        def __init__(self) -> None:
+            self.calls: list[tuple[tuple[int, int], str]] = []
+
+        def locate_box(self, img, target_desc, cutoff=0.65, **kw):
+            self.calls.append((img.size, target_desc))
+            if "scissors" in target_desc:
+                # Normalized box centered at (0.5, 0.5) -> viewport (640, 386), NOT Retina (1280, 773)!
+                return BoxResult(
+                    True, 0.49, 0.48, 0.51, 0.52, 0.84, "stub/jev", 210.0, 0.0,
+                    {"loupe": {"triggered_by": "small_target", "accepted": True}},
+                    loupe_used=True, loupe_passes=1, loupe_crop_norm=(0.25, 0.25, 0.75, 0.75),
+                )
+            if "tiny lock" in target_desc:
+                # Miss on full frame (2560x1546), HIT inside canvas ROI crop!
+                if len(self.calls) == 1:
+                    return BoxResult(False, 0, 0, 0, 0, 0.08, "stub/jev", 150.0, 0.0, {})
+                return BoxResult(True, 0.45, 0.45, 0.55, 0.55, 0.79, "stub/jev", 180.0, 0.0, {})
+            return BoxResult(False, 0, 0, 0, 0, 0.04, "stub/jev", 120.0, 0.0, {})
+
+    vb = _StubVisionBackend()
+    grounder = HybridGrounder.from_vision_backend(vb, lambda: retina_img, vision_cutoff=0.45, loupe_retry=True)
+
+    # 1. Real DOM button resolves via AX with 0 vision calls
+    r_dom = grounder.ground("Save Project button", snap)
+    assert r_dom.found and r_dom.source == "ax" and r_dom.ref == "e1"
+    assert vb.calls == []
+
+    # 2. Explicit canvas query still matches the canvas AX node
+    r_canvas = grounder.ground("Dark vector studio canvas", snap)
+    assert r_canvas.found and r_canvas.source == "ax" and r_canvas.ref == "e2"
+    assert vb.calls == []
+
+    # 3. Query for an icon INSIDE the named canvas MUST NOT hijack the canvas AX node -> routes to vision!
+    r_icon = grounder.ground("the small 24x24 scissors icon on the Dark vector studio canvas", snap)
+    assert r_icon.found and r_icon.source == "vision"
+    assert r_icon.center == (640, 386)  # Mapped cleanly into CSS viewport space, not 2x Retina pixels!
+    assert r_icon.meta["loupe_used"] is True and r_icon.meta["loupe_passes"] == 1
+    assert len(vb.calls) == 1
+
+    # 4. Full-frame miss on a sub-viewport <canvas> triggers automatic Canvas-ROI loupe rescue!
+    vb.calls.clear()
+    r_roi = grounder.ground("the tiny lock glyph inside the panel", snap)
+    assert r_roi.found and r_roi.source == "vision"
+    assert r_roi.meta.get("canvas_roi_rescued") is True
+    assert r_roi.meta.get("loupe_used") is True
+    assert len(vb.calls) == 2
+    # Center of canvas bbox (600, 100, 480, 360) is (840, 280)
+    assert r_roi.center is not None
+    assert abs(r_roi.center[0] - 840) <= 6 and abs(r_roi.center[1] - 280) <= 6
+
+
 def test_hard_bench_offline_tasks_pass(tmp_path: Path):
     """Run all offline Chromium + engine tasks from hard_bench cleanly."""
     payload = hard_bench.run_hard_suite(
@@ -1623,9 +1838,10 @@ def test_hard_bench_offline_tasks_pass(tmp_path: Path):
             "hard_dom_ax_svg_aria_injection_shield",
             "hard_live_openweb_wikisurf_gauntlet",
             "hard_spa_mutation_storm_resilience",
+            "hard_dark_canvas_small_icon_grounding",
         },
         db_path=tmp_path / "hard.db",
         json_path=tmp_path / "latest.json",
     )
-    assert payload["passed_tasks"] == payload["total_tasks"] == 11
+    assert payload["passed_tasks"] == payload["total_tasks"] == 12
     assert (tmp_path / "latest.json").is_file()

@@ -37,6 +37,7 @@ from __future__ import annotations
 import atexit
 import contextlib
 import difflib
+import inspect
 import json
 import math
 import os
@@ -3968,6 +3969,9 @@ def _tokens(s: str) -> list[str]:
     return _TOKEN_RE.findall(s.lower())
 
 
+_OPAQUE_VISUAL_ROLES: frozenset[str] = frozenset({"canvas", "img", "image"})
+
+
 @dataclass
 class GroundingResult:
     found: bool
@@ -3981,6 +3985,7 @@ class GroundingResult:
     reason: str = ""
     latency_ms: float = 0.0
     candidates: list[dict[str, Any]] = field(default_factory=list)
+    meta: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -3995,18 +4000,91 @@ class GroundingResult:
             "reason": self.reason,
             "latency_ms": self.latency_ms,
             "candidates": self.candidates,
+            "meta": dict(self.meta),
         }
 
 
 VisionFallback = Callable[[str, "AXSnapshot | None"], Any]
 
 
-class HybridGrounder:
-    """Resolve a target to an element: exact ref → fuzzy AX role+name → vision callback."""
+def _invoke_capture_fn(capture_fn: Callable[..., Any], snapshot: AXSnapshot | None) -> Any:
+    """Invoke a screenshot capture callback accepting either 0 or 1 (`snapshot`) positional args."""
+    try:
+        sig = inspect.signature(capture_fn)
+        params = list(sig.parameters.values())
+        has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+        pos = [
+            p
+            for p in params
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        if has_varargs or len(pos) >= 1:
+            return capture_fn(snapshot)
+        return capture_fn()
+    except (TypeError, ValueError):
+        return capture_fn()
 
-    def __init__(self, vision_fallback: VisionFallback | None = None, *, min_score: float = 0.6):
+
+def _snapshot_viewport(snapshot: AXSnapshot | None, fallback: tuple[int, int] | None = None) -> tuple[int, int] | None:
+    if snapshot is not None:
+        vp = snapshot.meta.get("viewport")
+        if isinstance(vp, (list, tuple)) and len(vp) == 2:
+            try:
+                vw, vh = int(round(float(vp[0]))), int(round(float(vp[1])))
+                if vw > 0 and vh > 0:
+                    return (vw, vh)
+            except (TypeError, ValueError):
+                pass
+    return fallback
+
+
+class HybridGrounder:
+    """Resolve a target to an element: exact ref → fuzzy AX role+name → vision callback/backend (with 2x loupe)."""
+
+    def __init__(
+        self,
+        vision_fallback: VisionFallback | None = None,
+        *,
+        min_score: float = 0.6,
+        vision_backend: Any = None,
+        capture_fn: Callable[..., Any] | None = None,
+        vision_cutoff: float = 0.65,
+        loupe_retry: bool = True,
+        loupe_conf_threshold: float | None = None,
+        loupe_zoom: float = 2.0,
+    ):
         self.vision_fallback = vision_fallback
         self.min_score = min_score
+        self.vision_backend = vision_backend
+        self.capture_fn = capture_fn
+        self.vision_cutoff = float(vision_cutoff)
+        self.loupe_retry = bool(loupe_retry)
+        self.loupe_conf_threshold = loupe_conf_threshold
+        self.loupe_zoom = float(loupe_zoom)
+
+    @classmethod
+    def from_vision_backend(
+        cls,
+        vision_backend: Any,
+        capture_fn: Callable[..., Any],
+        *,
+        min_score: float = 0.6,
+        vision_cutoff: float = 0.65,
+        loupe_retry: bool = True,
+        loupe_conf_threshold: float | None = None,
+        loupe_zoom: float = 2.0,
+    ) -> "HybridGrounder":
+        """Create a `HybridGrounder` backed by a `locate_box` vision backend with automatic 2x loupe retry."""
+        return cls(
+            None,
+            min_score=min_score,
+            vision_backend=vision_backend,
+            capture_fn=capture_fn,
+            vision_cutoff=vision_cutoff,
+            loupe_retry=loupe_retry,
+            loupe_conf_threshold=loupe_conf_threshold,
+            loupe_zoom=loupe_zoom,
+        )
 
     @staticmethod
     def parse_query(query: str) -> tuple[frozenset[str] | None, str]:
@@ -4065,6 +4143,14 @@ class HybridGrounder:
                 s = max(self._name_score(target, n.name), 0.95 * self._name_score(target, n.value) if n.value else 0.0)
                 if roles is not None:
                     s += 0.08
+                # An opaque `<canvas>` has no child AX nodes; if the query names extra sub-element
+                # tokens beyond the canvas's own accessible name (e.g. "gear icon on Dark canvas"),
+                # penalize the canvas container so vision fallback locates the interior pixel target.
+                if n.role == "canvas":
+                    n_core = set(_tokens(n.name)) - {"canvas"}
+                    t_core = set(target.split()) - {"canvas"}
+                    if t_core - n_core:
+                        s -= 0.45
             if n.interactive:
                 s += 0.04
             if not n.enabled:
@@ -4076,6 +4162,138 @@ class HybridGrounder:
             scored.append((s, n))
         scored.sort(key=lambda t: -t[0])  # stable: ties keep document order
         return scored
+
+    def _call_backend_locate_box(
+        self,
+        img: Any,
+        qtext: str,
+        *,
+        cutoff: float,
+        loupe_retry: bool,
+    ) -> Any:
+        fn = self.vision_backend.locate_box
+        extra: dict[str, Any] = {}
+        try:
+            sig = inspect.signature(fn)
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            if has_varkw or "loupe_retry" in sig.parameters:
+                extra["loupe_retry"] = loupe_retry
+            if (has_varkw or "loupe_conf_threshold" in sig.parameters) and self.loupe_conf_threshold is not None:
+                extra["loupe_conf_threshold"] = self.loupe_conf_threshold
+            if has_varkw or "loupe_zoom" in sig.parameters:
+                extra["loupe_zoom"] = self.loupe_zoom
+        except (TypeError, ValueError):
+            pass
+        return fn(img, qtext, cutoff, **extra)
+
+    def _ground_with_backend(
+        self,
+        qtext: str,
+        snapshot: AXSnapshot | None,
+    ) -> tuple[BBox | None, tuple[int, int] | None, float, dict[str, Any]]:
+        assert self.vision_backend is not None and self.capture_fn is not None
+        img = _invoke_capture_fn(self.capture_fn, snapshot)
+        img_size = (int(img.width), int(img.height))
+        viewport = _snapshot_viewport(snapshot, fallback=img_size) or img_size
+
+        box = self._call_backend_locate_box(
+            img,
+            qtext,
+            cutoff=self.vision_cutoff,
+            loupe_retry=self.loupe_retry,
+        )
+        canvas_roi_rescued = False
+        # If full-frame vision missed completely on a page with a sub-viewport <canvas>,
+        # retry once cropped to the canvas ROI (upscaled to safe backend dimensions).
+        if (
+            not getattr(box, "found", False)
+            and self.loupe_retry
+            and snapshot is not None
+            and img_size[0] >= 320
+            and img_size[1] >= 240
+        ):
+            vw, vh = viewport
+            canvases = [
+                n for n in snapshot.nodes
+                if n.role == "canvas"
+                and n.bbox is not None
+                and n.bbox[2] >= 160
+                and n.bbox[3] >= 120
+                and (n.bbox[2] * n.bbox[3]) < 0.80 * (vw * vh)
+            ]
+            if canvases:
+                canvas_node = max(canvases, key=lambda n: (n.bbox[2] * n.bbox[3]) if n.bbox else 0)
+                bx, by, bw, bh = canvas_node.bbox  # type: ignore[misc]
+                from PIL import Image as _PILImage
+                from .decisions import BoxResult, map_loupe_box_to_full
+
+                # Crop tightly to the <canvas> ROI (with small context margin + safe aspect/size floor)
+                sx = img_size[0] / max(1, vw)
+                sy = img_size[1] / max(1, vh)
+                pad_x = max(8, int(round(bw * sx * 0.04)))
+                pad_y = max(8, int(round(bh * sy * 0.04)))
+                rx0 = max(0, int(round(bx * sx)) - pad_x)
+                ry0 = max(0, int(round(by * sy)) - pad_y)
+                rx1 = min(img_size[0], int(round((bx + bw) * sx)) + pad_x)
+                ry1 = min(img_size[1], int(round((by + bh) * sy)) + pad_y)
+                rcw = max(1, rx1 - rx0)
+                rch = max(1, ry1 - ry0)
+                if rcw > 1 and rch > 1:
+                    # Keep safe aspect ratio (<= 2.1:1) and output dimensions (>= 520x340, <= 1280x960)
+                    if rcw > rch * 2.1:
+                        target_h = min(img_size[1], int(round(rcw / 2.1)))
+                        cy_i = (ry0 + ry1) // 2
+                        ry0 = max(0, min(img_size[1] - target_h, cy_i - target_h // 2))
+                        ry1 = min(img_size[1], ry0 + target_h)
+                        rch = max(1, ry1 - ry0)
+                    elif rch > rcw * 2.1:
+                        target_w = min(img_size[0], int(round(rch / 2.1)))
+                        cx_i = (rx0 + rx1) // 2
+                        rx0 = max(0, min(img_size[0] - target_w, cx_i - target_w // 2))
+                        rx1 = min(img_size[0], rx0 + target_w)
+                        rcw = max(1, rx1 - rx0)
+                    crop_rect_px = (rx0, ry0, rx1, ry1)
+                    crop_norm = (rx0 / img_size[0], ry0 / img_size[1], rx1 / img_size[0], ry1 / img_size[1])
+                    scale = max(1.0, 520.0 / rcw, 340.0 / rch)
+                    scale = min(scale, 1280.0 / rcw, 960.0 / rch)
+                    roi_img = img.crop(crop_rect_px).resize(
+                        (max(1, int(round(rcw * scale))), max(1, int(round(rch * scale)))),
+                        _PILImage.Resampling.LANCZOS,
+                    )
+                    roi_box = self._call_backend_locate_box(
+                        roi_img,
+                        qtext,
+                        cutoff=self.vision_cutoff,
+                        loupe_retry=True,
+                    )
+                    if getattr(roi_box, "found", False):
+                        ml, mt, mr, mb = map_loupe_box_to_full(
+                            (float(roi_box.left), float(roi_box.top), float(roi_box.right), float(roi_box.bottom)),
+                            crop_rect_px,
+                            img_size[0],
+                            img_size[1],
+                        )
+                        box = BoxResult(
+                            found=True,
+                            left=ml,
+                            top=mt,
+                            right=mr,
+                            bottom=mb,
+                            confidence=float(roi_box.confidence),
+                            model=str(getattr(roi_box, "model", "")),
+                            latency_ms=float(getattr(box, "latency_ms", 0.0)) + float(getattr(roi_box, "latency_ms", 0.0)),
+                            cost_usd=float(getattr(box, "cost_usd", 0.0)) + float(getattr(roi_box, "cost_usd", 0.0)),
+                            raw={"full_frame": getattr(box, "raw", {}), "canvas_roi": getattr(roi_box, "raw", {})},
+                            loupe_used=True,
+                            loupe_passes=int(getattr(roi_box, "loupe_passes", 0)) + 1,
+                            loupe_crop_norm=crop_norm,
+                        )
+                        canvas_roi_rescued = True
+
+        bbox, center, conf, meta = _coerce_vision_with_meta(box, viewport=viewport)
+        if canvas_roi_rescued:
+            meta["canvas_roi_rescued"] = True
+        return bbox, center, conf, meta
 
     def ground(self, query: str | dict[str, Any], snapshot: AXSnapshot | None) -> GroundingResult:
         t0 = time.perf_counter()
@@ -4101,32 +4319,83 @@ class HybridGrounder:
                 s, n = ranked[0]
                 return done(GroundingResult(True, "ax", qtext, n.ref, n, n.bbox, n.center, min(1.0, s), "ax role+name match", candidates=candidates))
 
-        if self.vision_fallback is None:
+        if self.vision_fallback is not None:
+            try:
+                v = self.vision_fallback(qtext, snapshot)
+            except Exception as e:  # noqa: BLE001
+                return done(GroundingResult(False, "none", qtext, reason=f"vision fallback failed: {type(e).__name__}: {e}", candidates=candidates))
+            bbox, center, conf, meta = _coerce_vision_with_meta(v, viewport=_snapshot_viewport(snapshot))
+        elif self.vision_backend is not None and self.capture_fn is not None:
+            try:
+                bbox, center, conf, meta = self._ground_with_backend(qtext, snapshot)
+            except Exception as e:  # noqa: BLE001
+                return done(GroundingResult(False, "none", qtext, reason=f"vision backend failed: {type(e).__name__}: {e}", candidates=candidates))
+        else:
             return done(GroundingResult(False, "none", qtext, reason="no AX match and no vision fallback configured", candidates=candidates))
-        try:
-            v = self.vision_fallback(qtext, snapshot)
-        except Exception as e:  # noqa: BLE001
-            return done(GroundingResult(False, "none", qtext, reason=f"vision fallback failed: {type(e).__name__}: {e}", candidates=candidates))
-        bbox, center, conf = _coerce_vision(v)
+
         if center is None:
-            return done(GroundingResult(False, "none", qtext, reason="no AX match; vision found nothing", candidates=candidates))
-        return done(GroundingResult(True, "vision", qtext, None, None, bbox, center, conf, "vision fallback (AX had no match)", candidates=candidates))
+            return done(GroundingResult(False, "none", qtext, reason="no AX match; vision found nothing", candidates=candidates, meta=meta))
+        reason = "vision fallback with 2x loupe refocus" if meta.get("loupe_used") else "vision fallback (AX had no match)"
+        return done(GroundingResult(True, "vision", qtext, None, None, bbox, center, conf, reason, candidates=candidates, meta=meta))
 
 
-def _coerce_vision(v: Any) -> tuple[BBox | None, tuple[int, int] | None, float]:
+def _coerce_vision_with_meta(
+    v: Any,
+    *,
+    viewport: tuple[int, int] | None = None,
+) -> tuple[BBox | None, tuple[int, int] | None, float, dict[str, Any]]:
+    meta: dict[str, Any] = {}
     if v is None or v is False:
-        return None, None, 0.0
+        return None, None, 0.0, meta
+    # Duck-typed BoxResult from OpenRouterHybridBackend / LiquidDirectBackend
+    if all(hasattr(v, attr) for attr in ("found", "left", "top", "right", "bottom")):
+        conf = float(getattr(v, "confidence", 0.0) or 0.0)
+        raw = getattr(v, "raw", None)
+        if getattr(v, "loupe_used", False):
+            meta["loupe_used"] = True
+            meta["loupe_passes"] = int(getattr(v, "loupe_passes", 1) or 1)
+        if getattr(v, "loupe_crop_norm", None):
+            meta["loupe_crop_norm"] = list(getattr(v, "loupe_crop_norm"))
+        if isinstance(raw, dict) and isinstance(raw.get("loupe"), dict):
+            meta["loupe"] = dict(raw["loupe"])
+        if getattr(v, "model", ""):
+            meta["vision_model"] = str(getattr(v, "model"))
+        if getattr(v, "latency_ms", None) is not None:
+            meta["vision_latency_ms"] = round(float(getattr(v, "latency_ms")), 1)
+        if not getattr(v, "found", False):
+            return None, None, conf, meta
+        l, t, r, b = float(v.left), float(v.top), float(v.right), float(v.bottom)
+        if r <= 1.5 and b <= 1.5:
+            if viewport is None:
+                return None, None, conf, meta
+            vw, vh = viewport
+            x0 = int(round(l * vw))
+            y0 = int(round(t * vh))
+            x1 = int(round(r * vw))
+            y1 = int(round(b * vh))
+        else:
+            x0, y0, x1, y1 = int(round(l)), int(round(t)), int(round(r)), int(round(b))
+        bw = max(1, x1 - x0)
+        bh = max(1, y1 - y0)
+        bbox: BBox = (x0, y0, bw, bh)
+        center = (int(round(x0 + bw / 2.0)), int(round(y0 + bh / 2.0)))
+        return bbox, center, conf, meta
+
     conf = 0.5
-    bbox: BBox | None = None
-    center: tuple[int, int] | None = None
+    bbox = None
+    center = None
     if isinstance(v, (tuple, list)):
         if len(v) == 4:
             bbox = tuple(int(round(float(x))) for x in v)  # type: ignore[assignment]
         elif len(v) == 2:
             center = (int(round(float(v[0]))), int(round(float(v[1]))))
     elif isinstance(v, dict):
+        if isinstance(v.get("meta"), dict):
+            meta.update(v["meta"])
+        if "loupe_used" in v:
+            meta["loupe_used"] = bool(v["loupe_used"])
         if v.get("found") is False:
-            return None, None, 0.0
+            return None, None, float(v.get("confidence", 0.0) or 0.0), meta
         conf = float(v.get("confidence", v.get("score", 0.5)) or 0.5)
         if v.get("bbox"):
             bbox = tuple(int(round(float(x))) for x in v["bbox"])  # type: ignore[assignment]
@@ -4138,6 +4407,11 @@ def _coerce_vision(v: Any) -> tuple[BBox | None, tuple[int, int] | None, float]:
             bbox = (int(v["x"]), int(v["y"]), int(v["w"]), int(v["h"]))
     if bbox is not None and center is None:
         center = (int(round(bbox[0] + bbox[2] / 2)), int(round(bbox[1] + bbox[3] / 2)))
+    return bbox, center, conf, meta
+
+
+def _coerce_vision(v: Any) -> tuple[BBox | None, tuple[int, int] | None, float]:
+    bbox, center, conf, _ = _coerce_vision_with_meta(v)
     return bbox, center, conf
 
 
