@@ -82,26 +82,67 @@ def _person_name_mismatch(query: str, cand_title: str) -> bool:
     )
 
 
+def _wiki_fetch_json(url: str, headers: dict[str, str], timeout: int = 8) -> dict[str, Any] | None:
+    req = urllib.request.Request(url, headers=headers)
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code == 429 and attempt == 0:
+                retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                try:
+                    delay = min(max(float(retry_after or 0.5), 0.2), 2.0)
+                except ValueError:
+                    delay = 0.8
+                time.sleep(delay)
+                continue
+            return None
+        except Exception:
+            return None
+    return None
+
+
 def fetch_wikipedia_grounding(query: str, timeout: int = 8) -> dict[str, Any] | None:
     """
-    Resolve a query to the best English Wikipedia article via official MediaWiki search + REST summary API.
-    Returns `{title, url, description, extract, key_facts}` or None if nothing relevant found.
+    Resolve a query to the best English Wikipedia article via official Wikimedia REST summary
+    (fast single-hop path) with MediaWiki search fallback.
+    Returns `{title, url, description, extract}` or None if nothing relevant found.
     """
-    headers = {"User-Agent": "omarchy-pilot-live-stage/0.5 (research-companion)"}
+    headers = {
+        "User-Agent": "OmarchyPilot/0.5 (https://github.com/SEBK4C/omarchy-pilot; research-companion) Python/3",
+        "Accept": "application/json",
+    }
     q = " ".join((query or "").split()).strip()
     if not q:
         return None
 
-    # 1. MediaWiki search for canonical title
+    # 1. Fast path: direct Varnish-cached REST summary (follows redirects in 1 round-trip)
+    direct_slug = urllib.parse.quote(q.replace(" ", "_"), safe="()_-–—")
+    direct = _wiki_fetch_json(
+        f"https://en.wikipedia.org/api/rest_v1/page/summary/{direct_slug}",
+        headers=headers,
+        timeout=timeout,
+    )
+    if isinstance(direct, dict) and direct.get("type") not in ("disambiguation", "no-extract"):
+        direct_title = str(direct.get("title") or "").strip()
+        direct_extract = " ".join(str(direct.get("extract") or "").split())
+        if direct_title and direct_extract and not _person_name_mismatch(q, direct_title):
+            return {
+                "title": direct_title,
+                "url": ((direct.get("content_urls") or {}).get("desktop") or {}).get("page")
+                or f"https://en.wikipedia.org/wiki/{direct_slug}",
+                "description": str(direct.get("description") or ""),
+                "extract": direct_extract[:900],
+            }
+
+    # 2. Fallback: MediaWiki search for canonical title
     search_url = (
         "https://en.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit=3&srsearch="
         + urllib.parse.quote(q)
     )
-    req = urllib.request.Request(search_url, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            sdata = json.loads(r.read().decode("utf-8"))
-    except Exception:
+    sdata = _wiki_fetch_json(search_url, headers=headers, timeout=timeout)
+    if not isinstance(sdata, dict):
         return None
 
     hits = (sdata.get("query") or {}).get("search") or []
@@ -122,19 +163,16 @@ def fetch_wikipedia_grounding(query: str, timeout: int = 8) -> dict[str, Any] | 
     if not canonical:
         return None
 
-    # 2. Fetch concise REST summary
-    slug = urllib.parse.quote(canonical.replace(" ", "_"))
+    # 3. Fetch concise REST summary for canonical hit
+    slug = urllib.parse.quote(canonical.replace(" ", "_"), safe="()_-–—")
     sum_url = f"https://en.wikipedia.org/api/rest_v1/page/summary/{slug}"
-    req2 = urllib.request.Request(sum_url, headers=headers)
-    try:
-        with urllib.request.urlopen(req2, timeout=timeout) as r2:
-            summary = json.loads(r2.read().decode("utf-8"))
-    except Exception:
+    summary = _wiki_fetch_json(sum_url, headers=headers, timeout=timeout)
+    if not isinstance(summary, dict):
         return {
             "title": canonical,
             "url": f"https://en.wikipedia.org/wiki/{slug}",
             "description": "",
-            "extract": re.sub(r"<[^>]+>", "", str(hits[0].get("snippet", ""))),
+            "extract": re.sub(r"<[^>]+>", "", str(chosen_hit.get("snippet", ""))),
         }
 
     extract = " ".join(str(summary.get("extract") or "").split())

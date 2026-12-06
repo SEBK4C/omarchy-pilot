@@ -960,39 +960,48 @@ class CDPAXExtractor:
         calls: list[tuple[str, dict[str, Any] | None]] = [
             ("Accessibility.getFullAXTree", {} if max_depth is None else {"depth": max_depth}),
             ("Page.getLayoutMetrics", {}),
+            ("Page.getFrameTree", {}),
         ]
         strategy = self.bbox_strategy
         if strategy in ("auto", "domsnapshot"):
             calls.append(("DOMSnapshot.captureSnapshot", {"computedStyles": [], "includeDOMRects": True}))
         res = sess.call_many(calls, raise_errors=False)
-        ax_res, metrics = res[0], res[1]
-        dsnap = res[2] if len(res) > 2 else None
+        ax_res, metrics, frame_tree_res = res[0], res[1], res[2]
+        dsnap = res[3] if len(res) > 3 else None
         if isinstance(ax_res, Exception):
             raise ax_res
         t_ax = time.perf_counter()
         raw_nodes: list[dict[str, Any]] = ax_res.get("nodes") or []
         title, url = "", ""
 
-        by_id = {n.get("nodeId"): n for n in raw_nodes}
-        referenced = {c for n in raw_nodes for c in (n.get("childIds") or [])}
-        root = next((n for n in raw_nodes if n.get("nodeId") not in referenced), raw_nodes[0] if raw_nodes else None)
-
-        ordered: list[tuple[dict[str, Any], int]] = []
-        if root is not None:
-            stack: list[tuple[dict[str, Any], int]] = [(root, 0)]
-            seen: set[Any] = set()
-            while stack:
-                node, depth = stack.pop()
-                nid = node.get("nodeId")
-                if nid in seen:
-                    continue
-                seen.add(nid)
-                if _ax_value(node.get("role")) == "MenuListPopup":
-                    continue  # closed <select> popup: its options are not clickable until it opens
-                ordered.append((node, depth))
-                kids = [by_id[c] for c in (node.get("childIds") or []) if c in by_id]
-                for k in reversed(kids):
-                    stack.append((k, depth + 1))
+        def _walk_ax(nodes_list: list[dict[str, Any]]) -> list[_Kept]:
+            by_id = {n.get("nodeId"): n for n in nodes_list}
+            referenced = {c for n in nodes_list for c in (n.get("childIds") or [])}
+            root = next((n for n in nodes_list if n.get("nodeId") not in referenced), nodes_list[0] if nodes_list else None)
+            ordered: list[tuple[dict[str, Any], int]] = []
+            if root is not None:
+                stack: list[tuple[dict[str, Any], int]] = [(root, 0)]
+                seen: set[Any] = set()
+                while stack:
+                    node, depth = stack.pop()
+                    nid = node.get("nodeId")
+                    if nid in seen:
+                        continue
+                    seen.add(nid)
+                    if _ax_value(node.get("role")) == "MenuListPopup":
+                        continue  # closed <select> popup: its options are not clickable until it opens
+                    ordered.append((node, depth))
+                    kids = [by_id[c] for c in (node.get("childIds") or []) if c in by_id]
+                    for k in reversed(kids):
+                        stack.append((k, depth + 1))
+            out_kept: list[_Kept] = []
+            for node, depth in ordered:
+                k = self._classify(node, depth)
+                if k is not None:
+                    if not k.value and k.role in _LIVE_TEXT_ROLES:
+                        k.value = _subtree_text(node, by_id)
+                    out_kept.append(k)
+            return out_kept
 
         for n in raw_nodes:
             if normalize_role(_ax_value(n.get("role"))) == "rootwebarea":
@@ -1002,16 +1011,60 @@ class CDPAXExtractor:
                         url = str(_prop_value(p) or "")
                 break
 
-        kept: list[_Kept] = []
-        for node, depth in ordered:
-            k = self._classify(node, depth)
-            if k is not None:
-                if not k.value and k.role in _LIVE_TEXT_ROLES:
-                    k.value = _subtree_text(node, by_id)
-                kept.append(k)
-
+        kept: list[_Kept] = _walk_ax(raw_nodes)
         backend_ids = [k.bid for k in kept if k.bid]
         boxes, bbox_source = self._bboxes(sess, backend_ids, dsnap, strategy)
+
+        # Also walk accessible child iframes (e.g. embedded terms/payment/consent frames) and
+        # translate their bounding boxes into top-level viewport coordinates so click_ref works!
+        child_frames = _collect_child_frames(frame_tree_res) if isinstance(frame_tree_res, dict) else []
+        if child_frames:
+            frame_calls: list[tuple[str, dict[str, Any]]] = []
+            for fid, _parent_id in child_frames:
+                ax_params: dict[str, Any] = {"frameId": fid}
+                if max_depth is not None:
+                    ax_params["depth"] = max_depth
+                frame_calls.append(("Accessibility.getFullAXTree", ax_params))
+                frame_calls.append(("DOM.getFrameOwner", {"frameId": fid}))
+            fres = sess.call_many(frame_calls, raise_errors=False)
+            frame_offsets: dict[str, tuple[int, int]] = {}
+            owner_bids: dict[str, int] = {}
+            child_ax_map: dict[str, list[dict[str, Any]]] = {}
+            for idx, (fid, _pid) in enumerate(child_frames):
+                c_ax = fres[idx * 2]
+                c_own = fres[idx * 2 + 1]
+                if isinstance(c_ax, dict) and c_ax.get("nodes"):
+                    child_ax_map[fid] = c_ax["nodes"]
+                if isinstance(c_own, dict) and c_own.get("backendNodeId"):
+                    owner_bids[fid] = int(c_own["backendNodeId"])
+            if owner_bids:
+                needed_owners = [bid for bid in owner_bids.values() if bid not in boxes]
+                if needed_owners:
+                    owner_boxes, _ = self._bboxes(sess, needed_owners, dsnap, strategy)
+                    boxes.update(owner_boxes)
+                for fid, parent_id in child_frames:
+                    obid = owner_bids.get(fid)
+                    obox = boxes.get(obid) if obid else None
+                    px, py = frame_offsets.get(parent_id, (0, 0))
+                    if obox:
+                        frame_offsets[fid] = (px + obox[0], py + obox[1])
+                    else:
+                        frame_offsets[fid] = (px, py)
+            for fid, c_raw in child_ax_map.items():
+                c_kept = _walk_ax(c_raw)
+                if not c_kept:
+                    continue
+                ox, oy = frame_offsets.get(fid, (0, 0))
+                c_bids = [k.bid for k in c_kept if k.bid]
+                c_boxes = _boxes_from_domsnapshot(dsnap, set(c_bids), frame_id=fid) if isinstance(dsnap, dict) else {}
+                missing_c = [b for b in c_bids if b not in c_boxes]
+                if missing_c:
+                    c_boxes.update(_boxes_from_boxmodel(sess, missing_c))
+                for bid, (bx, by, bw, bh) in c_boxes.items():
+                    boxes[bid] = (bx + ox, by + oy, bw, bh)
+                kept.extend(c_kept)
+                raw_nodes.extend(c_raw)
+
         t_box = time.perf_counter()
         nodes = self._assemble(kept, boxes, self._viewport(metrics), title)
         t1 = time.perf_counter()
@@ -1198,16 +1251,46 @@ class CDPAXExtractor:
         return _boxes_from_js(sess, backend_ids), "js"
 
 
-def _boxes_from_domsnapshot(dsnap: dict[str, Any], wanted: set[int]) -> dict[int, BBox]:
-    """Map backendNodeId → viewport CSS-px bbox from ONE ``DOMSnapshot.captureSnapshot``.
+def _collect_child_frames(frame_tree_res: dict[str, Any]) -> list[tuple[str, str]]:
+    """Return ordered `(frameId, parentFrameId)` pairs for every child frame in `Page.getFrameTree`."""
+    root_tree = frame_tree_res.get("frameTree") or {}
+    root_id = str((root_tree.get("frame") or {}).get("id") or "")
+    out: list[tuple[str, str]] = []
 
-    Layout bounds are document-relative; subtract the document's scroll offset. Only the main
-    document is used (``getFullAXTree`` without ``frameId`` covers the main frame only).
+    def _visit(node: dict[str, Any], parent_id: str) -> None:
+        for child in node.get("childFrames") or []:
+            fid = str((child.get("frame") or {}).get("id") or "")
+            if fid:
+                out.append((fid, parent_id))
+                _visit(child, fid)
+
+    _visit(root_tree, root_id)
+    return out
+
+
+def _boxes_from_domsnapshot(
+    dsnap: dict[str, Any], wanted: set[int], *, frame_id: str | None = None,
+) -> dict[int, BBox]:
+    """Map backendNodeId → document-viewport CSS-px bbox from ONE ``DOMSnapshot.captureSnapshot``.
+
+    When ``frame_id`` is ``None``, reads the main document (``docs[0]``). When ``frame_id`` is
+    given, matches the child document whose string-table ``frameId`` equals ``frame_id``.
     """
     docs = dsnap.get("documents") or []
     if not docs:
         return {}
-    doc = docs[0]
+    if frame_id is None:
+        doc = docs[0]
+    else:
+        strings = dsnap.get("strings") or []
+        doc = None
+        for cand in docs[1:]:
+            fidx = cand.get("frameId")
+            if isinstance(fidx, int) and 0 <= fidx < len(strings) and strings[fidx] == frame_id:
+                doc = cand
+                break
+        if doc is None:
+            return {}
     backend = (doc.get("nodes") or {}).get("backendNodeId") or []
     layout = doc.get("layout") or {}
     idxs = layout.get("nodeIndex") or []

@@ -874,8 +874,9 @@ class LiveEmailDrafter:
             self._log("recipient_removed", email=email, reason=reason)
         return found
 
-    def _remove_by_name(self, sentence: str) -> None:
+    def _remove_by_name(self, sentence: str, *, skip_emails: set[str] | None = None) -> None:
         s = self._state
+        skip = skip_emails or set()
         for m in _NAME_REMOVE_RE.finditer(sentence):
             verb_is_take = m.group(0).lower().startswith("take")
             tail = bool(m.group("tail")) or bool(re.match(r"\s+(?:off|out)\b", sentence[m.end():], re.I))
@@ -884,6 +885,8 @@ class LiveEmailDrafter:
             names = {n.lower().strip("'’") for n in (m.group("n1"), m.group("n2")) if n}
             hits = []
             for email in s.to + s.cc:
+                if email in skip:
+                    continue
                 local, domain = email.split("@")
                 parts = {p for p in re.split(r"[._+\-]", local) if len(p) >= 2}
                 if names & parts:
@@ -1018,12 +1021,14 @@ class LiveEmailDrafter:
         snap = self._snapshot()
 
         matches = extract_spoken_emails(text)
+        added_this_turn: set[str] = set()
         for m in matches:
             self._spoken.add(m["email"])
             if m["role"] == "remove":
                 self._remove_recipient(m["email"])
             else:
                 self._add_recipient(m["email"], m["role"], raw=m["raw"] if m["spoken"] else "")
+                added_this_turn.add(m["email"])
         spans = [m["span"] for m in matches]
 
         offset = 0
@@ -1035,8 +1040,7 @@ class LiveEmailDrafter:
             if not sent:
                 continue
             has_address = any(a < end and b > start for a, b in spans)
-            if not has_address:
-                self._remove_by_name(sent)
+            self._remove_by_name(sent, skip_emails=added_this_turn)
             sm = _SUBJECT_RE.search(sent)
             if sm:
                 subj = _clean_text(sm.group("s"), 120)
@@ -1059,6 +1063,12 @@ class LiveEmailDrafter:
             action = _parse_action(sent, speaker)
             if action:
                 self._add_action(action)
+                continue
+            # Natural room follow-up sentence after a spoken recipient/topic setup: capture as a
+            # concise body point when the draft still has no body content yet.
+            if (s.to or self._subject_explicit or self._topic) and not s.body_bullets and not s.action_items:
+                if len(sent.split()) >= 3 and not _READY_RE.search(sent):
+                    self._add_bullet(sent)
 
         self._apply_refiner(text, speaker)
 

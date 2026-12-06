@@ -753,8 +753,17 @@ def run_slides_agent(
 
         # Accumulate speech since the last slide update (capped at 52s) so skipped host-pivot transitions NEVER vanish!
         win_start = max(start_s, last_slide_update_video_t if updates else start_s, cur_t - 52.0)
+
+        def _carry_speaker(window_start_t: float) -> str | None:
+            if window_start_t <= start_s + 0.5:
+                return None
+            prior = diarize_transcript_window(segments, start_s, window_start_t, ep.speaker_hint)
+            return prior[-1].speaker if prior else None
+
         if ambient_v10:
-            diar_turns = diarize_transcript_window(segments, win_start, cur_t + 2.0, ep.speaker_hint)
+            diar_turns = diarize_transcript_window(
+                segments, win_start, cur_t + 2.0, ep.speaker_hint, initial_speaker=_carry_speaker(win_start),
+            )
             new_utterance = format_diarized_window(diar_turns) or slice_transcript(segments, win_start, cur_t + 2.0)
         else:
             new_utterance = slice_transcript(segments, win_start, cur_t + 2.0)
@@ -835,7 +844,10 @@ def run_slides_agent(
             mode_note = f"UPDATE EXISTING SLIDE #{slide_num} cleanly without changing its core topic."
             prior_json = json.dumps(asdict(active_spec), indent=2)
             if ambient_v10:
-                diar_slide = diarize_transcript_window(segments, slide_speech_start_t, cur_t + 2.0, ep.speaker_hint)
+                diar_slide = diarize_transcript_window(
+                    segments, slide_speech_start_t, cur_t + 2.0, ep.speaker_hint,
+                    initial_speaker=_carry_speaker(slide_speech_start_t),
+                )
                 slide_transcript = format_diarized_window(diar_slide) or slice_transcript(segments, slide_speech_start_t, cur_t + 2.0)
             else:
                 slide_transcript = slice_transcript(segments, slide_speech_start_t, cur_t + 2.0)
@@ -1009,7 +1021,10 @@ def run_slides_agent(
                 spec.archetype = active_spec.archetype
                 spec.subtitle = f"{format_mmss(slide_start_video_t)}–{format_mmss(cur_t)} · Slide {slide_num} · {attrib}"
                 if ambient_v10:
-                    diar_slide = diarize_transcript_window(segments, slide_speech_start_t, cur_t + 2.0, ep.speaker_hint)
+                    diar_slide = diarize_transcript_window(
+                        segments, slide_speech_start_t, cur_t + 2.0, ep.speaker_hint,
+                        initial_speaker=_carry_speaker(slide_speech_start_t),
+                    )
                     slide_transcript = format_diarized_window(diar_slide) or slice_transcript(segments, slide_speech_start_t, cur_t + 2.0)
                 else:
                     slide_transcript = slice_transcript(segments, slide_speech_start_t, cur_t + 2.0)

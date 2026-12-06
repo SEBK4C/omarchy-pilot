@@ -1,6 +1,6 @@
 # Design System — Ulm Precision Instrument
 
-This document records the built visual world of `omarchy-pilot` across its four human-facing surfaces: the **1920x1200 Ambient Room Projector View**, the **920x520 Excalidraw Live Slide Compiler**, the **Omarchy Native Wayland Overlay & Top-Bar Widget**, and the **Interactive Audited Action Gallery**.
+This document records the built visual world of `omarchy-pilot` across its human-facing surfaces: the **1920x1200 Ambient Room Projector View**, the **Omarchy Native Wayland Overlay & Top-Bar Widget**, and the **Interactive Audited Action Gallery**. Stock Excalidraw slides (`excalidraw_bridge.py`) intentionally preserve native Excalidraw hand-drawn visual language by default.
 
 ## Visual World
 
@@ -33,7 +33,7 @@ Self-hosted OFL fonts vendored in [`src/omarchy_pilot/assets/fonts/`](src/omarch
 - **Display (`Bricolage Grotesque`, Regular/Bold):** Room titles, slide headings, section headers, and interlock headlines (`letter-spacing: -0.025em`).
 - **Body (`Work Sans`, Regular/Bold):** Claims, summaries, bullets, action items, and controls (room-legible from 3–4 m on the projector).
 - **Technical Data (`Red Hat Mono`, Regular/Bold, `tabular-nums`):** Strictly for timestamps, latencies (`0.4 ms`), percentages (`79%`), frame counters (`01 / 04`), URLs, and email addresses — never used as decorative headings.
-- **Native Excalidraw Slides:** `fontFamily: 2` (clean sans) for headlines/cards/takeaways and `fontFamily: 3` (monospace) for timestamps and citations, with `roughness: 0` and sharp corners (`roundness: null`).
+- **Native Excalidraw Slides (`excalidraw_bridge.py`):** Preserve stock Excalidraw's native hand-drawn visual language (`fontFamily: 1`, `roughness: 1`, rounded native boxes, soft role palette) by default so live slides feel native inside unmodified Excalidraw.
 - **Native Omarchy Bar (`Panel.qml`):** Inherits live Omarchy `bar.fontFamily` and `Commons.Color.foreground` so it remains native to any active Omarchy desktop theme.
 
 ## Signature Moves
@@ -45,5 +45,5 @@ Self-hosted OFL fonts vendored in [`src/omarchy_pilot/assets/fonts/`](src/omarch
 ## Surface Modes & Craft Floor
 
 - **Projector View (`Experience`):** Zero nested rounded cards, zero ALL-CAPS eyebrow labels above headings, zero neon glows, zero gradient button washes, and zero clipped claims across 0–6 diagram nodes.
-- **Excalidraw Slides (`Canvas`):** Zero overlaps, zero crossings, zero overflows across all five archetypes (`dialectic`, `causal_chain`, `stat_spotlight`, `comparison_matrix`, `concept_map`); locked alabaster plate and grouped datum bars preserve human edits cleanly.
+- **Excalidraw Slides (`Canvas`):** Zero overlaps, zero crossings, zero overflows across all five archetypes (`dialectic`, `causal_chain`, `stat_spotlight`, `comparison_matrix`, `concept_map`), preserving native Excalidraw hand-drawn visual language and human edits cleanly.
 - **HUD Overlay, Top-Bar Panel & Action Gallery (`Operate`):** Unmapped and click-through (`mask: Region {}`) when idle; native Omarchy top-bar controls; `prefers-reduced-motion` respected; custom scrollbars, focus rings, and keyboard controls (`←`/`→`, `Space`, `Home`/`End`, `1`/`2`/`4`) in the gallery.

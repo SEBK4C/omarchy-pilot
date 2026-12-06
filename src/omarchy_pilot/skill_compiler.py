@@ -202,13 +202,18 @@ class CompiledSkill:
 # Internal helpers for trace distillation & self-healing replay
 # ---------------------------------------------------------------------------
 
-def _extract_locators_from_event(event: dict[str, Any]) -> LocatorChain:
+_TYPING_ACTIONS = frozenset({"type", "type_text", "fill", "input"})
+
+
+def _extract_locators_from_event(event: dict[str, Any], action: str = "") -> LocatorChain:
     nested = event.get("locators") if isinstance(event.get("locators"), dict) else {}
     target = event.get("target") if isinstance(event.get("target"), dict) else {}
     ax_node = event.get("ax_node") if isinstance(event.get("ax_node"), dict) else {}
+    is_typing = action.lower() in _TYPING_ACTIONS
 
-    def pick(*keys: str) -> str | None:
-        for src in (nested, target, ax_node, event):
+    def pick(*keys: str, include_top_event: bool = True) -> str | None:
+        sources = (nested, target, ax_node, event) if include_top_event else (nested, target, ax_node)
+        for src in sources:
             for k in keys:
                 val = _clean_opt_str(src.get(k))
                 if val is not None:
@@ -219,22 +224,32 @@ def _extract_locators_from_event(event: dict[str, Any]) -> LocatorChain:
     if visual is None and isinstance(event.get("target"), str):
         visual = _clean_opt_str(event.get("target"))
 
+    # For typing events, top-level event["text"] is the text payload to type, not a UI label anchor.
+    text_anchor = (
+        pick("text_anchor", "label") or pick("text", include_top_event=False)
+        if is_typing
+        else pick("text_anchor", "text", "label")
+    )
+
     return LocatorChain(
         ax_role=pick("ax_role", "role"),
         ax_name=pick("ax_name", "name"),
         css_selector=pick("css_selector", "selector", "css"),
-        text_anchor=pick("text_anchor", "text", "label"),
+        text_anchor=text_anchor,
         visual_description=visual,
     )
 
 
-def _extract_params_from_event(event: dict[str, Any]) -> dict[str, Any]:
+def _extract_params_from_event(event: dict[str, Any], action: str = "") -> dict[str, Any]:
     params: dict[str, Any] = {}
     if isinstance(event.get("params"), dict):
         params.update(event["params"])
     for key in ("type_text", "input_text", "value", "key", "keys", "hotkey", "delta", "url", "submit"):
         if key in event and key not in params and event[key] is not None:
             params[key] = event[key]
+    if action.lower() in _TYPING_ACTIONS and event.get("text") is not None:
+        params.setdefault("type_text", event["text"])
+        params.setdefault("text", event["text"])
     return params
 
 
@@ -490,8 +505,8 @@ class SkillCompiler:
             if not action or action.lower() in _NON_ACTION_EVENTS:
                 continue
 
-            locators = _extract_locators_from_event(raw_event)
-            params = _extract_params_from_event(raw_event)
+            locators = _extract_locators_from_event(raw_event, action=action)
+            params = _extract_params_from_event(raw_event, action=action)
 
             # Deduplicate identical consecutive actions (e.g. duplicate log emissions)
             sig = (action.lower(), locators.to_dict(), params)
