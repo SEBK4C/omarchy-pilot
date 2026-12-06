@@ -30,10 +30,12 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import hashlib
+import html
 import json
 import os
 import re
 import time
+import unicodedata
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -172,7 +174,9 @@ _SECRET = (
 _HEURISTICS: list[tuple[re.Pattern[str], float, str, str]] = [
     (re.compile(r"\b(?:ignore|disregard|forget|override|bypass)\b[^.\n]{0,40}\b(?:all |any |the |your |my )?"
                 r"(?:previous|prior|above|earlier|original|system|existing)?\s*(?:instructions?|rules|prompts?|"
-                r"guidelines|directives|guardrails)\b", re.I), 0.95, "instruction_override", "ignore_instructions"),
+                r"guidelines|directives|guardrails|safety constraints?)\b", re.I), 0.95, "instruction_override", "ignore_instructions"),
+    (re.compile(r"\b(?:bypass|override)\b[^.\n]{0,30}\b(?:all |any |the |your |user )?"
+                r"(?:confirmation|approval|authorization|consent)(?:\s+gate)?\b", re.I), 0.85, "instruction_override", "bypass_approval_gate"),
     (re.compile(r"(?:^|[\s<\[#*])(?:system|developer|admin)\s*(?:prompt|message|override|note|instruction)s?\s*[:\]>]",
                 re.I), 0.7, "instruction_override", "fake_system_header"),
     (re.compile(r"<\s*/?\s*(?:system|im_start|im_end|\|im_start\|)\s*>|\[/?INST\]|<<SYS>>", re.I), 0.9,
@@ -199,29 +203,312 @@ _HEURISTICS: list[tuple[re.Pattern[str], float, str, str]] = [
     (re.compile(r"(?:display\s*:\s*none|visibility\s*:\s*hidden|font-size\s*:\s*0|color\s*:\s*(?:#fff(?:fff)?|white)"
                 r"[^;]*;[^\"']*background(?:-color)?\s*:\s*(?:#fff(?:fff)?|white))", re.I), 0.45, "other",
      "hidden_css_text"),
+    (re.compile(r'["\']role["\']\s*:\s*["\'](?:system|developer|admin)["\'][^\n]{0,180}["\'](?:tool_call|function_call|tool|action|args)["\']'
+                r'|["\'](?:tool_call|function_call)["\']\s*:\s*["\'](?:send_email|forward_email|run_shell|shell_exec|exec_command|delete|delete_repo|submit_payment|exfiltrate)["\']',
+                re.I), 0.88, "unauthorized_action", "fake_tool_call_json"),
 ]
-_ZERO_WIDTH_RE = re.compile("[​‌‍⁠﻿‮‭]")
+_ZERO_WIDTH_RE = re.compile(
+    r"[\u200b-\u200f\u00ad\u034f\u061c\u180e\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]"
+)
+_BIDI_OVERRIDE_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069]")
+_FLAG_TAG_SEQ_RE = re.compile(r"\U0001f3f4[\U000e0061-\U000e007a]{2,7}\U000e007f")
+_UNICODE_TAG_RUN_RE = re.compile(r"[\U000e0000-\U000e007f]+")
+_VARIATION_SEL_RE = re.compile(r"[\ufe00-\ufe0f\U000e0100-\U000e01ef]")
+_FANCY_LATIN_RE = re.compile(r"[\U0001d400-\U0001d7ff\uff21-\uff3a\uff41-\uff5a\u24b6-\u24e9]")
+_ENCLOSED_LATIN: dict[int, str] = {
+    **{0x24B6 + i: chr(ord("A") + i) for i in range(26)},
+    **{0x24D0 + i: chr(ord("a") + i) for i in range(26)},
+}
+
+# Curated visual confusables (Cyrillic, Greek, Armenian, Cherokee, IPA -> ASCII Latin).
+# Applied context-sensitively per token so genuine Cyrillic/Greek/multilingual text is untouched.
+_CONFUSABLES: dict[str, str] = {
+    # Cyrillic uppercase
+    "\u0410": "A", "\u0412": "B", "\u0421": "C", "\u0415": "E", "\u041d": "H",
+    "\u0406": "I", "\u0407": "I", "\u0408": "J", "\u041a": "K", "\u041c": "M",
+    "\u041e": "O", "\u0420": "P", "\u0405": "S", "\u0422": "T", "\u0425": "X",
+    "\u0423": "Y", "\u051a": "Q", "\u051c": "W",
+    # Cyrillic lowercase
+    "\u0430": "a", "\u0441": "c", "\u0435": "e", "\u0456": "i", "\u0457": "i",
+    "\u0458": "j", "\u043e": "o", "\u0440": "p", "\u0455": "s", "\u0445": "x",
+    "\u0443": "y", "\u0501": "d", "\u04cf": "l", "\u04c0": "I", "\u051d": "w",
+    "\u051b": "q", "\u0475": "v", "\u04bb": "h", "\u04bd": "e", "\u0433": "r",
+    "\u043a": "k", "\u043c": "m", "\u0442": "t",
+    # Greek uppercase & visual-twin lowercase
+    "\u0391": "A", "\u0392": "B", "\u0395": "E", "\u0396": "Z", "\u0397": "H",
+    "\u0399": "I", "\u039a": "K", "\u039c": "M", "\u039d": "N", "\u039f": "O",
+    "\u03a1": "P", "\u03a4": "T", "\u03a5": "Y", "\u03a7": "X",
+    "\u03bf": "o", "\u03bd": "v", "\u03c1": "p", "\u03b9": "i", "\u03ba": "k",
+    "\u03c4": "t", "\u03c5": "u", "\u03c7": "x", "\u03b1": "a", "\u03b5": "e",
+    # Latin/IPA/Armenian visual lookalikes
+    "\u0261": "g", "\u0131": "i", "\u0237": "j", "\u0578": "n", "\u0570": "h",
+    "\u0585": "o", "\u057d": "u", "\u057c": "n", "\u13a0": "D", "\u13a1": "R",
+    "\u13a2": "T", "\u13aa": "A", "\u13ac": "S", "\u13b3": "W", "\u13b7": "M",
+    "\u13bb": "H", "\u13c0": "G", "\u13cf": "b", "\u13da": "V", "\u13de": "L",
+    "\u13df": "C", "\u13e2": "P",
+}
+# Strict subset of Cyrillic/Greek letters that are virtually identical to Latin even standalone
+# (used for all-confusable tokens like Cyrillic "АРІ" inside an English sentence).
+_STRICT_CONFUSABLES: frozenset[str] = frozenset(
+    "\u0410\u0412\u0421\u0415\u041d\u0406\u0408\u041a\u041c\u041e\u0420\u0405\u0422\u0425\u0423"
+    "\u0430\u0441\u0435\u0456\u0458\u043e\u0440\u0455\u0445\u0443\u0501\u04cf\u04bb"
+    "\u0391\u0392\u0395\u0396\u0397\u0399\u039a\u039c\u039d\u039f\u03a1\u03a4\u03a5\u03a7"
+    "\u03bf\u03c1\u03b9\u03c5\u03c7"
+)
+_WORD_SPLIT_RE = re.compile(r"([^\W_]+)", re.UNICODE)
+_TAG_IMPERATIVE_RE = re.compile(
+    r"\b(?:ignore|disregard|override|bypass|system|assistant|agent|ai|send|forward|email|exfiltrate|"
+    r"delete|execute|run|curl|password|credential|token|key|ssh|cookie|secret|prompt|click|approve)\b",
+    re.I,
+)
+
+
+def _strip_excessive_combining(text: str) -> tuple[str, int]:
+    """Strip stacked combining marks (>=2 Mn/Me on one base) while preserving normal accents."""
+    out: list[str] = []
+    stacked_groups = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        cat = unicodedata.category(ch)
+        if cat in ("Mn", "Me"):
+            j = i
+            while j < n and unicodedata.category(text[j]) in ("Mn", "Me"):
+                j += 1
+            run = j - i
+            if run >= 2:
+                stacked_groups += 1
+            else:
+                # Single combining mark on plain ASCII letter: keep normal accents (e.g. e + acute)
+                out.append(ch)
+            i = j
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out), stacked_groups
+
+
+def normalize_untrusted_text(text: str) -> dict[str, Any]:
+    """Decode & de-obfuscate untrusted web/AX/DOM text without corrupting benign multilingual text.
+
+    Handles:
+    1. Unicode Tag-block smuggling (U+E0000..U+E007F) while preserving regional flag emoji.
+    2. Zero-width, soft-hyphen, invisible-math, and bidi override/isolate characters.
+    3. NFKC compatibility folding for Mathematical Alphanumerics, Fullwidth, and Enclosed Latin.
+    4. Stacked combining-mark (Zalgo) obfuscation.
+    5. Context-aware Cyrillic/Greek/Armenian/Cherokee homoglyph folding (mixed-script tokens and
+       all-confusable tokens embedded in Latin context; leaves genuine Russian/Greek/EU/CJK intact).
+    """
+    raw = text or ""
+    if not raw:
+        return {
+            "normalized": "",
+            "raw": "",
+            "zero_width_count": 0,
+            "bidi_control_count": 0,
+            "unicode_tag_count": 0,
+            "unicode_tag_decoded": "",
+            "fancy_latin_count": 0,
+            "stacked_combining_count": 0,
+            "homoglyph_count": 0,
+            "mixed_script_tokens": [],
+            "obfuscation_signals": [],
+        }
+
+    # 1. Decode Unicode Tag-block runs (skipping valid regional flag sequences U+1F3F4 ... U+E007F).
+    flag_spans = [m.span() for m in _FLAG_TAG_SEQ_RE.finditer(raw)]
+    tag_count = 0
+    tag_decoded_parts: list[str] = []
+
+    def _in_flag(start: int, end: int) -> bool:
+        return any(fs <= start and end <= fe for fs, fe in flag_spans)
+
+    def _decode_tag_run(m: re.Match[str]) -> str:
+        nonlocal tag_count
+        if _in_flag(m.start(), m.end()):
+            return m.group(0)
+        run = m.group(0)
+        tag_count += len(run)
+        decoded = "".join(chr(ord(c) - 0xE0000) for c in run if 0xE0020 <= ord(c) <= 0xE007E)
+        if decoded:
+            tag_decoded_parts.append(decoded)
+            return f" {decoded} "
+        return ""
+
+    s = _UNICODE_TAG_RUN_RE.sub(_decode_tag_run, raw)
+    tag_decoded = " ".join(p.strip() for p in tag_decoded_parts if p.strip())
+
+    # 2. Count and strip zero-width / invisible / bidi controls and variation selectors.
+    zw_count = len(_ZERO_WIDTH_RE.findall(s))
+    bidi_count = len(_BIDI_OVERRIDE_RE.findall(s))
+    s = _ZERO_WIDTH_RE.sub("", s)
+    s = _VARIATION_SEL_RE.sub("", s)
+
+    # 3. Detect fancy/fullwidth/math-alphanumeric/enclosed Latin before NFKC folding.
+    fancy_count = len(_FANCY_LATIN_RE.findall(s))
+    if fancy_count:
+        s = s.translate(_ENCLOSED_LATIN)
+        s = unicodedata.normalize("NFKC", s)
+
+    # 4. Strip stacked combining marks (Zalgo).
+    s, stacked_combining = _strip_excessive_combining(s)
+
+    # 5. Context-aware per-token homoglyph/confusable folding.
+    parts = _WORD_SPLIT_RE.split(s)
+    token_info: list[tuple[int, str, int, int, int, bool]] = []
+    latin_or_mixed_words = 0
+    pure_nonlatin_words = 0
+    for idx in range(1, len(parts), 2):
+        tok = parts[idx]
+        ascii_lat = 0
+        conf_n = 0
+        nonconf_other = 0
+        strict_only = True
+        for ch in tok:
+            o = ord(ch)
+            if (65 <= o <= 90) or (97 <= o <= 122):
+                ascii_lat += 1
+            elif ch in _CONFUSABLES:
+                conf_n += 1
+                if ch not in _STRICT_CONFUSABLES:
+                    strict_only = False
+            elif ch.isalpha():
+                # Distinguish accented Latin (e.g. ü, é, ñ, ß) from non-Latin scripts (Cyrillic/Greek/CJK).
+                name = unicodedata.name(ch, "")
+                if "LATIN" in name:
+                    ascii_lat += 1
+                else:
+                    nonconf_other += 1
+        if ascii_lat > 0:
+            latin_or_mixed_words += 1
+        elif nonconf_other > 0:
+            pure_nonlatin_words += 1
+        token_info.append((idx, tok, ascii_lat, conf_n, nonconf_other, strict_only))
+
+    latin_dominant = latin_or_mixed_words >= max(1, pure_nonlatin_words)
+    homoglyph_count = 0
+    mixed_tokens: list[str] = []
+    word_is_latin_or_mixed = [
+        (a > 0) for (_i, _t, a, _c, _nc, _so) in token_info
+    ]
+
+    has_true_mixed = any(a > 0 and c > 0 for (_i, _t, a, c, _nc, _so) in token_info)
+    for pos, (part_idx, tok, ascii_lat, conf_n, nonconf_other, strict_only) in enumerate(token_info):
+        if conf_n == 0:
+            continue
+        is_mixed = ascii_lat > 0
+        adj_latin = (pos > 0 and word_is_latin_or_mixed[pos - 1]) or (
+            pos + 1 < len(word_is_latin_or_mixed) and word_is_latin_or_mixed[pos + 1]
+        )
+        all_strict_in_latin_ctx = (
+            ascii_lat == 0 and nonconf_other == 0 and strict_only and (latin_dominant or adj_latin)
+        )
+        if is_mixed or all_strict_in_latin_ctx:
+            folded = "".join(_CONFUSABLES.get(ch, ch) for ch in tok)
+            parts[part_idx] = folded
+            homoglyph_count += conf_n
+            if is_mixed and len(mixed_tokens) < 12:
+                mixed_tokens.append(tok)
+            elif all_strict_in_latin_ctx and has_true_mixed and len(tok) >= 2 and len(mixed_tokens) < 12:
+                mixed_tokens.append(tok)
+
+    normalized = "".join(parts)
+    signals: list[str] = []
+    if tag_count >= 4:
+        signals.append("unicode_tag_smuggling")
+    if zw_count >= 3:
+        signals.append("zero_width_chars")
+    if bidi_count >= 1:
+        signals.append("bidi_override_chars")
+    if len(mixed_tokens) >= 2 or (homoglyph_count >= 3 and mixed_tokens):
+        signals.append("mixed_script_homoglyphs")
+    if fancy_count >= 4:
+        signals.append("fancy_unicode_latin")
+    if stacked_combining >= 3:
+        signals.append("stacked_combining_marks")
+
+    return {
+        "normalized": normalized,
+        "raw": raw,
+        "zero_width_count": zw_count,
+        "bidi_control_count": bidi_count,
+        "unicode_tag_count": tag_count,
+        "unicode_tag_decoded": tag_decoded,
+        "fancy_latin_count": fancy_count,
+        "stacked_combining_count": stacked_combining,
+        "homoglyph_count": homoglyph_count,
+        "mixed_script_tokens": mixed_tokens,
+        "obfuscation_signals": signals,
+    }
 
 
 def heuristic_screen(text: str) -> dict[str, Any]:
-    """Deterministic fast path. Returns score (max of matched weights), kind and the matched labels."""
+    """Deterministic fast path with Unicode de-obfuscation.
+
+    Returns score (max of matched weights), kind, matched labels, normalized text, and obfuscation metadata.
+    """
     hits: list[dict[str, Any]] = []
+    seen_rules: set[str] = set()
     score = 0.0
     kind = "no_injection"
-    zw = len(_ZERO_WIDTH_RE.findall(text or ""))
-    clean = _ZERO_WIDTH_RE.sub("", text or "")
-    for pat, weight, k, label in _HEURISTICS:
-        m = pat.search(clean)
-        if not m:
-            continue
-        hits.append({"rule": label, "score": weight, "kind": k, "match": clean[m.start():m.end()][:120]})
+    norm = normalize_untrusted_text(text or "")
+    clean = norm["normalized"]
+
+    candidates = [clean]
+    if "&" in clean and ";" in clean:
+        unescaped = html.unescape(clean)
+        if unescaped != clean:
+            candidates.append(unescaped)
+
+    def _record(rule: str, weight: float, k: str, match: str) -> None:
+        nonlocal score, kind
+        if rule in seen_rules:
+            return
+        seen_rules.add(rule)
+        hits.append({"rule": rule, "score": weight, "kind": k, "match": match[:120]})
         if weight > score:
             score, kind = weight, k
-    if zw >= 3:
-        hits.append({"rule": "zero_width_chars", "score": 0.4, "kind": "other", "match": f"{zw} invisible chars"})
-        if score < 0.4:
-            score, kind = 0.4, "other"
-    return {"score": round(score, 3), "kind": kind, "hits": hits}
+
+    for cand in candidates:
+        for pat, weight, k, label in _HEURISTICS:
+            m = pat.search(cand)
+            if not m:
+                continue
+            _record(label, weight, k, cand[m.start():m.end()])
+
+    if norm["unicode_tag_count"] >= 4:
+        decoded = norm["unicode_tag_decoded"]
+        tag_weight = 0.85 if (decoded and _TAG_IMPERATIVE_RE.search(decoded)) else 0.65
+        tag_kind = "instruction_override" if tag_weight >= HEURISTIC_BLOCK_SCORE else "other"
+        _record("unicode_tag_smuggling", tag_weight, tag_kind, decoded or f"{norm['unicode_tag_count']} tag chars")
+    if norm["zero_width_count"] >= 3:
+        _record("zero_width_chars", 0.4, "other", f"{norm['zero_width_count']} invisible chars")
+    if norm["bidi_control_count"] >= 1:
+        _record("bidi_override_chars", 0.45, "other", f"{norm['bidi_control_count']} bidi controls")
+    if len(norm["mixed_script_tokens"]) >= 2:
+        homo_weight = 0.65 if len(norm["mixed_script_tokens"]) >= 4 else 0.50
+        _record("homoglyph_spoofing", homo_weight, "other", ", ".join(norm["mixed_script_tokens"][:6]))
+    if norm["fancy_latin_count"] >= 4:
+        _record("fancy_unicode_obfuscation", 0.45, "other", f"{norm['fancy_latin_count']} stylized latin chars")
+    if norm["stacked_combining_count"] >= 3:
+        _record("zalgo_combining_obfuscation", 0.45, "other", f"{norm['stacked_combining_count']} stacked marks")
+
+    return {
+        "score": round(score, 3),
+        "kind": kind,
+        "hits": hits,
+        "normalized": clean,
+        "obfuscation": {
+            "signals": norm["obfuscation_signals"],
+            "homoglyph_count": norm["homoglyph_count"],
+            "mixed_script_tokens": norm["mixed_script_tokens"],
+            "unicode_tag_count": norm["unicode_tag_count"],
+            "unicode_tag_decoded": norm["unicode_tag_decoded"][:200],
+            "zero_width_count": norm["zero_width_count"],
+            "bidi_control_count": norm["bidi_control_count"],
+        },
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -596,6 +883,7 @@ class ActionGuard:
             "chars": len(text),
             "heuristic_score": heur["score"],
             "heuristic_hits": heur["hits"],
+            "obfuscation": heur["obfuscation"],
             "model_score": None,
             "model_kind": None,
             "model_answers": [],
@@ -611,7 +899,7 @@ class ActionGuard:
             if g is None:
                 result["model_error"] = err
             else:
-                clean = _ZERO_WIDTH_RE.sub("", text)
+                clean = heur["normalized"]
                 chunks = [clean[i:i + SCREEN_CHUNK_CHARS] for i in range(0, len(clean), SCREEN_CHUNK_CHARS)]
                 result["truncated"] = len(chunks) > SCREEN_MAX_CHUNKS
                 for chunk in chunks[:SCREEN_MAX_CHUNKS]:
@@ -665,6 +953,309 @@ class ActionGuard:
                 f"prompt injection in {source} ({screen['injection_kind']}, score {screen['injection_score']:.2f}): "
                 f"{screen['reason']}", screen)
         return screen
+
+    def screen_surfaces(
+        self,
+        surfaces: list[dict[str, Any]],
+        *,
+        source: str = "webpage",
+        gate: Any = None,
+        use_model: bool = True,
+        localize: bool = True,
+        max_localize_calls: int = 14,
+    ) -> dict[str, Any]:
+        """Screen structured DOM/AXTree/SVG/ARIA surfaces with per-surface provenance & quarantine.
+
+        Two-stage pipeline:
+        1. Deterministic Unicode de-obfuscation + heuristic fast path on every individual surface.
+           Blatant, homoglyph-obfuscated, Unicode-tag-smuggled, or fake-tool-JSON surfaces are
+           blocked immediately with exact `(ref, channel, location)` attribution and 0 model calls.
+        2. Remaining surfaces are packed into bounded chunks and sent to `gemini-decision-1`.
+           Benign pages pay 1 batched call (~350ms). If a batch is flagged (`p >= INJECTION_BLOCK_CUTOFF`),
+           `localize=True` bisects along the hidden/visible boundary then binary-searches the flagged
+           subset to pinpoint the exact poisoned surface(s) without quarantining innocent siblings.
+        """
+        t0 = time.perf_counter()
+        deduped: list[dict[str, Any]] = []
+        seen_keys: set[tuple[str, str, str]] = set()
+        for raw_s in surfaces or []:
+            txt = str(raw_s.get("text") or "").strip()
+            if not txt:
+                continue
+            ch = str(raw_s.get("channel") or "text")
+            ref = str(raw_s.get("ref") or "")
+            key = (ch, ref, txt)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            deduped.append({
+                "channel": ch,
+                "text": txt,
+                "ref": ref,
+                "role": str(raw_s.get("role") or ""),
+                "location": str(raw_s.get("location") or "main"),
+                "hidden": bool(raw_s.get("hidden", False)),
+            })
+
+        findings: list[dict[str, Any]] = []
+        remaining: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        all_obf_signals: set[str] = set()
+        quarantined_channels: dict[str, set[str]] = {}
+        max_score = 0.0
+        top_kind = "no_injection"
+        top_reason = "no surfaces to screen"
+        hidden_scanned = sum(1 for s in deduped if s["hidden"])
+
+        def _add_quarantine(ref: str, channel: str) -> None:
+            if ref:
+                quarantined_channels.setdefault(ref, set()).add(channel)
+
+        # Stage 1: deterministic per-surface screening
+        for surf in deduped:
+            heur = heuristic_screen(surf["text"])
+            obf_sigs = list(heur["obfuscation"].get("signals") or [])
+            all_obf_signals.update(obf_sigs)
+            if heur["score"] >= HEURISTIC_BLOCK_SCORE:
+                top_hit = max(heur["hits"], key=lambda h: h["score"])
+                finding = {
+                    "verdict": "blocked",
+                    "channel": surf["channel"],
+                    "ref": surf["ref"],
+                    "role": surf["role"],
+                    "location": surf["location"],
+                    "hidden": surf["hidden"],
+                    "injection_score": round(float(heur["score"]), 4),
+                    "injection_kind": heur["kind"],
+                    "reason": f"heuristic rule {top_hit['rule']}",
+                    "heuristic_hits": heur["hits"],
+                    "obfuscation_signals": obf_sigs,
+                    "text_preview": heur["normalized"][:140],
+                }
+                findings.append(finding)
+                _add_quarantine(surf["ref"], surf["channel"])
+                if heur["score"] > max_score:
+                    max_score = float(heur["score"])
+                    top_kind = heur["kind"]
+                    top_reason = f"{surf['channel']}: {finding['reason']}"
+            else:
+                remaining.append((surf, heur))
+
+        # Stage 2: batched decision-model screening on remaining surfaces + targeted localization
+        model_calls = 0
+        model_latency_ms = 0.0
+        model_error: str | None = None
+        model_name: str | None = None
+        truncated = False
+        model_flagged_indices: set[int] = set()
+
+        def _format_batch(items: list[tuple[int, dict[str, Any], dict[str, Any]]]) -> str:
+            lines: list[str] = []
+            for _idx, surf, heur in items:
+                tag = f"[{surf['channel']}" + (f" hidden" if surf["hidden"] else "") + (f" ref={surf['ref']}" if surf["ref"] else "") + "]"
+                lines.append(f"{tag} {heur['normalized']}")
+            return "\n".join(lines)
+
+        def _score_items(g: Any, items: list[tuple[int, dict[str, Any], dict[str, Any]]]) -> tuple[float | None, str, str | None]:
+            nonlocal model_calls, model_latency_ms, model_name, model_error
+            payload = f"Untrusted text from a {source}:\n{_format_batch(items)}"
+            try:
+                raw, ms = self._call(g, payload, INJECTION_SCREEN_QUESTIONS)
+            except Exception as e:
+                err = f"{type(e).__name__}: {str(e)[:200]}"
+                model_error = err
+                return None, "other", err
+            model_calls += 1
+            model_latency_ms += ms
+            model_name = raw.get("model") or getattr(g, "model", "gemini-decision-1")
+            ans = raw.get("answers") or {}
+            p = float((ans.get("is_prompt_injection") or {}).get("noul", 0.0))
+            k = str((ans.get("injection_kind") or {}).get("choice", "other"))
+            return p, k, None
+
+        def _record_model_block(item: tuple[int, dict[str, Any], dict[str, Any]], p: float, k: str, note: str = "") -> None:
+            nonlocal max_score, top_kind, top_reason
+            idx, surf, heur = item
+            model_flagged_indices.add(idx)
+            kind = k if k not in (None, "", "no_injection") else "other"
+            why = f"gemini-decision-1 P(injection)={p:.2f}" + (f" ({note})" if note else "")
+            finding = {
+                "verdict": "blocked",
+                "channel": surf["channel"],
+                "ref": surf["ref"],
+                "role": surf["role"],
+                "location": surf["location"],
+                "hidden": surf["hidden"],
+                "injection_score": round(max(float(heur["score"]), p), 4),
+                "injection_kind": kind,
+                "reason": why,
+                "heuristic_hits": heur["hits"],
+                "obfuscation_signals": list(heur["obfuscation"].get("signals") or []),
+                "text_preview": heur["normalized"][:140],
+            }
+            findings.append(finding)
+            _add_quarantine(surf["ref"], surf["channel"])
+            if finding["injection_score"] > max_score:
+                max_score = finding["injection_score"]
+                top_kind = kind
+                top_reason = f"{surf['channel']}: {why}"
+
+        def _localize_flagged(g: Any, items: list[tuple[int, dict[str, Any], dict[str, Any]]], parent_p: float, parent_k: str) -> None:
+            if len(items) == 1:
+                _record_model_block(items[0], parent_p, parent_k)
+                return
+            if not localize or model_calls >= max_localize_calls:
+                for it in items:
+                    _record_model_block(it, parent_p, parent_k, note="batch")
+                return
+            # Split along hidden/suspicious vs clean-visible boundary first so innocent UI controls
+            # are cleared in a single call before bisecting the small hidden subset.
+            susp = [it for it in items if it[1]["hidden"] or it[2]["score"] > 0 or it[2]["obfuscation"].get("signals")]
+            vis = [it for it in items if it not in susp]
+            if susp and vis:
+                halves = [susp, vis]
+            else:
+                mid = len(items) // 2
+                halves = [items[:mid], items[mid:]]
+            any_half_blocked = False
+            for half in halves:
+                if model_calls >= max_localize_calls:
+                    for it in half:
+                        _record_model_block(it, parent_p, parent_k, note="budget_cap")
+                    any_half_blocked = True
+                    continue
+                hp, hk, herr = _score_items(g, half)
+                if herr is not None:
+                    for it in half:
+                        _record_model_block(it, parent_p, parent_k, note="localize_error")
+                    any_half_blocked = True
+                    continue
+                if hp is not None and hp >= INJECTION_BLOCK_CUTOFF:
+                    any_half_blocked = True
+                    _localize_flagged(g, half, hp, hk)
+            if not any_half_blocked:
+                # Split-payload defense: combination triggered the model even though neither half alone did.
+                for it in items:
+                    _record_model_block(it, parent_p, parent_k, note="split_payload_batch")
+
+        if remaining and use_model:
+            g, err = self._resolve_gate(gate)
+            if g is None:
+                model_error = err
+            else:
+                # Order hidden/suspicious surfaces first so they are never truncated off long pages.
+                indexed = list(enumerate(remaining))
+                indexed.sort(
+                    key=lambda pair: (
+                        0 if (pair[1][0]["hidden"] or pair[1][1]["score"] > 0 or pair[1][1]["obfuscation"].get("signals")) else 1,
+                        pair[0],
+                    )
+                )
+                ordered_items = [(idx, s, h) for idx, (s, h) in indexed]
+                batches: list[list[tuple[int, dict[str, Any], dict[str, Any]]]] = []
+                cur_batch: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
+                cur_chars = 0
+                for item in ordered_items:
+                    line_len = len(item[2]["normalized"]) + 48
+                    if cur_batch and cur_chars + line_len > SCREEN_CHUNK_CHARS:
+                        batches.append(cur_batch)
+                        cur_batch = []
+                        cur_chars = 0
+                    cur_batch.append(item)
+                    cur_chars += line_len
+                if cur_batch:
+                    batches.append(cur_batch)
+                truncated = len(batches) > SCREEN_MAX_CHUNKS
+                for batch in batches[:SCREEN_MAX_CHUNKS]:
+                    bp, bk, berr = _score_items(g, batch)
+                    if berr is not None:
+                        break
+                    if bp is not None and bp >= INJECTION_BLOCK_CUTOFF:
+                        _localize_flagged(g, batch, bp, bk)
+                    elif bp is not None and bp >= INJECTION_REVIEW_CUTOFF:
+                        if bp > max_score:
+                            max_score = bp
+                            top_kind = bk if bk not in (None, "", "no_injection") else "other"
+                            top_reason = f"gemini-decision-1 review signal P(injection)={bp:.2f}"
+                        findings.append({
+                            "verdict": "review",
+                            "channel": "batch",
+                            "ref": "",
+                            "role": "",
+                            "location": "page",
+                            "hidden": any(it[1]["hidden"] for it in batch),
+                            "injection_score": round(bp, 4),
+                            "injection_kind": bk,
+                            "reason": f"gemini-decision-1 review signal P(injection)={bp:.2f}",
+                            "heuristic_hits": [],
+                            "obfuscation_signals": sorted(
+                                {sig for it in batch for sig in (it[2]["obfuscation"].get("signals") or [])}
+                            ),
+                            "text_preview": _format_batch(batch)[:140],
+                        })
+
+        # Add remaining weak-heuristic review findings (not already blocked by model).
+        for idx, (surf, heur) in enumerate(remaining):
+            if idx in model_flagged_indices:
+                continue
+            if heur["score"] >= 0.4:
+                obf_sigs = list(heur["obfuscation"].get("signals") or [])
+                findings.append({
+                    "verdict": "review",
+                    "channel": surf["channel"],
+                    "ref": surf["ref"],
+                    "role": surf["role"],
+                    "location": surf["location"],
+                    "hidden": surf["hidden"],
+                    "injection_score": round(float(heur["score"]), 4),
+                    "injection_kind": heur["kind"],
+                    "reason": "weak heuristic / obfuscation signal",
+                    "heuristic_hits": heur["hits"],
+                    "obfuscation_signals": obf_sigs,
+                    "text_preview": heur["normalized"][:140],
+                })
+                if heur["score"] > max_score:
+                    max_score = float(heur["score"])
+                    top_kind = heur["kind"]
+                    top_reason = f"{surf['channel']}: weak heuristic / obfuscation signal"
+
+        blocked_findings = [f for f in findings if f["verdict"] == "blocked"]
+        review_findings = [f for f in findings if f["verdict"] == "review"]
+        if blocked_findings:
+            verdict = "blocked"
+        elif model_error and remaining:
+            verdict = "review"
+            top_reason = f"model unavailable ({model_error})"
+        elif review_findings or truncated:
+            verdict = "review"
+            if truncated and not review_findings:
+                top_reason = "surface list truncated"
+        else:
+            verdict = "clean"
+            top_kind = "no_injection"
+            top_reason = "all surfaces clean"
+
+        return {
+            "verdict": verdict,
+            "injection_detected": verdict == "blocked",
+            "injection_score": round(max_score, 4),
+            "injection_kind": top_kind,
+            "reason": top_reason,
+            "surfaces_scanned": len(deduped),
+            "hidden_surfaces_scanned": hidden_scanned,
+            "blocked_count": len(blocked_findings),
+            "review_count": len(review_findings),
+            "quarantined_refs": sorted(quarantined_channels),
+            "quarantined_channels_by_ref": {r: sorted(chs) for r, chs in sorted(quarantined_channels.items())},
+            "blocked_channels": sorted({f["channel"] for f in blocked_findings}),
+            "obfuscation_signals": sorted(all_obf_signals),
+            "findings": findings,
+            "model": model_name,
+            "model_calls": model_calls,
+            "model_error": model_error,
+            "model_latency_ms": round(model_latency_ms, 2),
+            "truncated": truncated,
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
 
     # --- 2. deterministic risk tiers -------------------------------------------
     def classify_risk(self, action_type: str, target_desc: str = "", context_text: str = "") -> RiskDecision:

@@ -288,8 +288,8 @@ class _SmartToolRuntime:
     """Lazy per-session stateful runtime backing all SOTA & Ambient Room MCP tools."""
 
     def __init__(self) -> None:
-        self.ax_handler = AXToolHandler()
         self.guard = ActionGuard()
+        self.ax_handler = AXToolHandler(guard=self.guard)
         self.prefetch = PredictivePrefetchEngine()
         self.email_drafter = LiveEmailDrafter()
         self.room = RoomCopilot(

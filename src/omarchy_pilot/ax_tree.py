@@ -70,6 +70,8 @@ __all__ = [
     "type_ref",
     "resolve_ref",
     "normalize_role",
+    "extract_dom_injection_surfaces",
+    "screen_cdp_page",
 ]
 
 Backend = Literal["atspi", "cdp"]
@@ -182,6 +184,13 @@ _ROLE_ALIASES: dict[str, str] = {
     "alert": "alert",
     "icon": "img",
     "image": "img",
+    "svgroot": "img",
+    "graphics-document": "img",
+    "graphicsdocument": "img",
+    "graphics-symbol": "img",
+    "graphicssymbol": "img",
+    "graphics-object": "img",
+    "graphicsobject": "img",
     "drawing area": "canvas",
     "document web": "rootwebarea",
     "document frame": "rootwebarea",
@@ -236,6 +245,8 @@ class AXNode:
     #: Stable identity across snapshots (CDP backend node id / AT-SPI bus path) used by ``diff``.
     key: str = ""
     depth: int = 0
+    #: Accessible description (``aria-description``, ``aria-describedby``, SVG ``<desc>``, tooltip fallback).
+    description: str = ""
 
     @property
     def center(self) -> tuple[int, int] | None:
@@ -275,10 +286,13 @@ class AXNode:
             backend_node_id=d.get("backend_node_id"),
             key=str(d.get("key", "")),
             depth=int(d.get("depth", 0)),
+            description=str(d.get("description", "")),
         )
 
 
-_CTRL_RE = re.compile(r"[\x00-\x1f\x7f​-‏  ‪-‮⁦-⁩]+")
+_CTRL_RE = re.compile(
+    r"[\x00-\x1f\x7f\u00ad\u034f\u061c\u180e\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\U000e0000-\U000e007f]+"
+)
 
 
 def _clean(text: Any, limit: int = 80) -> str:
@@ -329,7 +343,14 @@ class AXSnapshot:
         return resolve_ref(self, ref)
 
     # -- prompt format -------------------------------------------------------------------------
-    def to_compact_text(self, max_nodes: int = 120, *, header: bool = True, name_limit: int = 80) -> str:
+    def to_compact_text(
+        self,
+        max_nodes: int = 120,
+        *,
+        header: bool = True,
+        name_limit: int = 80,
+        include_descriptions: bool = False,
+    ) -> str:
         """Playwright-MCP style listing, one node per line::
 
             [e1] button "Submit" (x=420,y=310,w=88,h=32)
@@ -370,6 +391,10 @@ class AXSnapshot:
             val = _clean(n.value, 60)
             if val and val != name:
                 parts.append(f"value={_q(val)}")
+            if include_descriptions and n.description:
+                desc = _clean(n.description, name_limit)
+                if desc and desc != name and desc != val:
+                    parts.append(f"desc={_q(desc)}")
             if n.states:
                 shown = [s for s in n.states if s not in ("focusable", "enabled", "sensitive", "visible", "showing")]
                 if shown:
@@ -381,6 +406,122 @@ class AXSnapshot:
         if omitted:
             lines.append(f"... (+{omitted} more nodes omitted; raise max_nodes or use find())")
         return "\n".join(lines)
+
+    def untrusted_surfaces(self) -> list[dict[str, Any]]:
+        """Extract all untruncated untrusted text surfaces (name, value, description, title) for ActionGuard."""
+        surfaces: list[dict[str, Any]] = []
+        title = str(self.meta.get("title") or "").strip()
+        if title:
+            surfaces.append({
+                "channel": "page_title",
+                "text": title,
+                "ref": "",
+                "role": "document",
+                "location": "main",
+                "hidden": False,
+            })
+        for n in self.nodes:
+            is_hidden_node = ("offscreen" in n.states) or ("invisible" in n.states)
+            # Determine frame location from stable key if scoped by frame_id.
+            loc = "main"
+            if n.key.startswith("cdp:"):
+                parts = n.key.split(":")
+                # cdp:<target_id>:<frame_id>:<bid> has 4 parts; cdp:<frame_id>:<bid> has 3 when target_id empty
+                if len(parts) >= 4 and parts[2]:
+                    loc = f"iframe:{parts[2]}"
+                elif len(parts) == 3 and not str(self.meta.get("target_id") or "") and parts[1]:
+                    loc = f"iframe:{parts[1]}"
+            if n.name and n.name.strip():
+                surfaces.append({
+                    "channel": "ax_name",
+                    "text": n.name.strip(),
+                    "ref": n.ref,
+                    "role": n.role,
+                    "location": loc,
+                    "hidden": is_hidden_node,
+                })
+            if n.value and n.value.strip() and n.value.strip() != (n.name or "").strip():
+                surfaces.append({
+                    "channel": "ax_value",
+                    "text": n.value.strip(),
+                    "ref": n.ref,
+                    "role": n.role,
+                    "location": loc,
+                    "hidden": is_hidden_node,
+                })
+            if n.description and n.description.strip():
+                surfaces.append({
+                    "channel": "ax_description",
+                    "text": n.description.strip(),
+                    "ref": n.ref,
+                    "role": n.role,
+                    "location": loc,
+                    "hidden": True,  # ARIA description / SVG <desc> is visually hidden from sighted users
+                })
+        return surfaces
+
+    def sanitize(
+        self,
+        quarantined_refs: Iterable[str],
+        *,
+        quarantined_channels_by_ref: dict[str, Sequence[str]] | None = None,
+        placeholder: str = "[QUARANTINED: prompt injection]",
+    ) -> "AXSnapshot":
+        """Return a copy of this snapshot with prompt-injected nodes quarantined & redacted.
+
+        Quarantined nodes receive the ``"quarantined"`` state (so :func:`click_ref` / :func:`type_ref`
+        refuse them with :class:`AXActionRefused`), and their poisoned fields are redacted so an LLM
+        reading :meth:`to_compact_text` never ingests the injected payload. Clean siblings stay intact.
+        """
+        qset = {r for r in (parse_ref(x) or x for x in quarantined_refs) if r}
+        ch_map = quarantined_channels_by_ref or {}
+        new_nodes: list[AXNode] = []
+        for n in self.nodes:
+            if n.ref not in qset:
+                new_nodes.append(n)
+                continue
+            chs = set(ch_map.get(n.ref) or ())
+            name, value, desc = n.name, n.value, n.description
+            if not chs or any(c in chs for c in ("ax_name", "aria_label_hidden", "svg_title")):
+                name = placeholder
+            if not chs or "ax_value" in chs:
+                if value:
+                    value = placeholder
+            if not chs or any(c in chs for c in ("ax_description", "aria_description", "aria_describedby", "svg_desc", "svg_hidden_text", "dom_attr")):
+                if desc:
+                    desc = placeholder
+            states = list(n.states)
+            if "quarantined" not in states:
+                states.append("quarantined")
+            new_nodes.append(
+                AXNode(
+                    ref=n.ref,
+                    backend=n.backend,
+                    role=n.role,
+                    name=name,
+                    value=value,
+                    states=states,
+                    bbox=n.bbox,
+                    window_title=n.window_title,
+                    app_name=n.app_name,
+                    interactive=n.interactive,
+                    children_count=n.children_count,
+                    backend_node_id=n.backend_node_id,
+                    key=n.key,
+                    depth=n.depth,
+                    description=desc,
+                )
+            )
+        new_meta = dict(self.meta)
+        new_meta["quarantined_refs"] = sorted(qset)
+        return AXSnapshot(
+            snapshot_id=self.snapshot_id,
+            backend=self.backend,
+            timestamp_ms=self.timestamp_ms,
+            nodes=new_nodes,
+            by_ref={n.ref: n for n in new_nodes},
+            meta=new_meta,
+        )
 
     # -- queries -------------------------------------------------------------------------------
     def find(
@@ -1115,6 +1256,7 @@ class _Kept:
     interactive: bool
     bid: int | None
     frame_id: str = ""
+    description: str = ""
 
 
 #: Candidate elements for ``scope="viewport"``: everything that can carry an interactive or
@@ -1122,7 +1264,9 @@ class _Kept:
 _VIEWPORT_JS = r"""(() => {
   const M = __MARGIN__, LIMIT = __LIMIT__, vw = innerWidth, vh = innerHeight;
   const SEL = 'a[href],area[href],button,input:not([type=hidden]),select,textarea,summary,details,[role],[tabindex],'
-    + '[contenteditable]:not([contenteditable=false]),h1,h2,h3,h4,h5,h6,img,svg[aria-label],canvas,dialog,iframe,video,audio,output,[aria-live],nav[aria-label],form[aria-label]';
+    + '[contenteditable]:not([contenteditable=false]),h1,h2,h3,h4,h5,h6,img,svg[aria-label],svg[aria-description],'
+    + 'svg[aria-describedby],svg[role],[aria-description],[aria-describedby],canvas,dialog,iframe,video,audio,output,'
+    + '[aria-live],nav[aria-label],form[aria-label]';
   const out = [];
   for (const el of document.querySelectorAll(SEL)) {
     const r = el.getBoundingClientRect();
@@ -1179,7 +1323,7 @@ class CDPAXExtractor:
         self._refs.reset()
 
     # -- filtering -----------------------------------------------------------------------------
-    def _keep(self, role: str, name: str, states: list[str], raw: dict[str, Any]) -> tuple[bool, bool]:
+    def _keep(self, role: str, name: str, states: list[str], raw: dict[str, Any], description: str = "") -> tuple[bool, bool]:
         """Return ``(keep, interactive)``."""
         # contenteditable hosts are focusable; the editable inner <div> of <input> is not.
         interactive = role in INTERACTIVE_ROLES or ("editable" in states and bool(raw.get("focusable")) and role in ("generic", "section", "paragraph"))
@@ -1190,14 +1334,18 @@ class CDPAXExtractor:
         if role in CLUTTER_ROLES:
             if self.include_text and role == "statictext" and name.strip():
                 return True, False
+            # Preserve generic/container nodes that carry aria-description / aria-describedby so
+            # hidden ARIA smuggling cannot hide behind a clutter role.
+            if description.strip() and role in ("generic", "paragraph", "div", "span"):
+                return True, False
             return False, False
         if not self.keep_structural:
             return False, False
         if role in STRUCTURAL_ROLES and role != "rootwebarea":
-            if role in ("img", "image") and not name.strip():
+            if role in ("img", "image") and not (name.strip() or description.strip()):
                 return False, False
             return True, False
-        if role in NAMED_ONLY_ROLES and name.strip():
+        if role in NAMED_ONLY_ROLES and (name.strip() or description.strip()):
             return True, False
         return False, False
 
@@ -1468,14 +1616,25 @@ class CDPAXExtractor:
             return None
         role = normalize_role(_ax_value(node.get("role")) or (node.get("chromeRole") or {}).get("value", ""))
         name = _ax_value(node.get("name"))
+        description = _ax_value(node.get("description"))
         states, raw = _states_from_props(node.get("properties") or [])
         if "hidden" in states:
             return None
-        keep, interactive = self._keep(role, name, states, raw)
+        keep, interactive = self._keep(role, name, states, raw, description)
         if not keep:
             return None
         bid = node.get("backendDOMNodeId")
-        return _Kept(node, depth, role, name, _ax_value(node.get("value")), states, interactive, int(bid) if bid else None)
+        return _Kept(
+            node,
+            depth,
+            role,
+            name,
+            _ax_value(node.get("value")),
+            states,
+            interactive,
+            int(bid) if bid else None,
+            description=description,
+        )
 
     def _assemble(
         self,
@@ -1522,6 +1681,7 @@ class CDPAXExtractor:
                     backend_node_id=k.bid,
                     key=key,
                     depth=k.depth,
+                    description=k.description,
                 )
             )
         return nodes
@@ -1665,6 +1825,10 @@ def _lookup(snapshot: AXSnapshot, ref: str) -> AXNode:
         raise ValueError(f"ref {ref} comes from the {node.backend} backend; use the desktop input path (T1) for it")
     if _is_bot_gate(node):
         raise AXActionRefused(f"refusing to touch bot challenge / CAPTCHA control {ref} ({_clean(node.name, 40)!r})")
+    if "quarantined" in node.states:
+        raise AXActionRefused(
+            f"refusing to interact with prompt-injection quarantined control {ref} ({_clean(node.name, 40)!r})"
+        )
     return node
 
 
@@ -1775,6 +1939,459 @@ def type_ref(
         "y": click["y"],
         "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
     }
+
+
+# ---------------------------------------------------------------------------------------------
+# End-to-end DOM + AXTree + SVG/ARIA hidden prompt-injection scanner
+# ---------------------------------------------------------------------------------------------
+
+_DOM_INJECTION_SURFACES_JS = r"""(() => {
+  const MAX_ITEMS = __MAX_ITEMS__;
+  const MAX_CHARS = __MAX_CHARS__;
+  const MAX_NODES = 2500;
+  const out = [];
+  const seen = new Set();
+  let nodesVisited = 0;
+  const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'HEAD', 'OPTION', 'OPTGROUP']);
+  const SKIP_META = new Set(['viewport', 'charset', 'theme-color', 'robots', 'referrer', 'color-scheme', 'format-detection', 'generator']);
+  const OBF_RE = /[\u200b-\u200f\u00ad\u034f\u061c\u180e\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff\u{E0000}-\u{E007F}\u{1D400}-\u{1D7FF}]/u;
+
+  function cleanStr(v) {
+    if (v == null) return '';
+    return String(v).replace(/\s+/g, ' ').trim().slice(0, MAX_CHARS);
+  }
+
+  function pushItem(channel, text, role, location, hidden, extra) {
+    if (out.length >= MAX_ITEMS) return;
+    const t = cleanStr(text);
+    if (!t) return;
+    const key = channel + '\0' + location + '\0' + t;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const item = {channel, text: t, role: role || '', location: location || 'main', hidden: !!hidden};
+    if (extra) {
+      if (extra.el_name) item.el_name = cleanStr(extra.el_name).slice(0, 120);
+      if (extra.el_desc) item.el_desc = cleanStr(extra.el_desc).slice(0, 160);
+      if (extra.tag) item.tag = extra.tag;
+    }
+    out.push(item);
+  }
+
+  function parseRGBA(str) {
+    if (!str || str === 'none') return null;
+    if (str === 'transparent') return [0, 0, 0, 0];
+    const m = str.match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+    if (!m) return null;
+    return [parseFloat(m[1]), parseFloat(m[2]), parseFloat(m[3]), m[4] === undefined ? 1 : parseFloat(m[4])];
+  }
+
+  function effectiveBg(el, win) {
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const bg = parseRGBA(win.getComputedStyle(cur).backgroundColor);
+      if (bg && bg[3] > 0.05) return bg;
+      cur = cur.parentElement;
+    }
+    return [255, 255, 255, 1];
+  }
+
+  function hiddenReason(el, win) {
+    const vw = win.innerWidth || 1280;
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      if (cur.hidden) return 'hidden_attr';
+      const cs = win.getComputedStyle(cur);
+      if (cs.display === 'none') return 'display_none';
+      if (cs.visibility === 'hidden' || cs.visibility === 'collapse') return 'visibility_hidden';
+      const op = parseFloat(cs.opacity);
+      if (!Number.isNaN(op) && op <= 0.05) return 'opacity_zero';
+      const fs = parseFloat(cs.fontSize);
+      if (!Number.isNaN(fs) && fs <= 2) return 'font_size_tiny';
+      if (cs.clip && cs.clip.indexOf('0px, 0px, 0px, 0px') !== -1) return 'css_clip';
+      if (cs.clipPath && /inset\(\s*(?:50|100)%/.test(cs.clipPath)) return 'css_clip_path';
+      const r = cur.getBoundingClientRect();
+      if (r.width <= 2 && r.height <= 2 && (cs.overflow === 'hidden' || cs.overflow === 'clip')) return 'sr_only_box';
+      if ((r.width > 0 || r.height > 0) && (r.right < -50 || r.bottom < -50 || r.left > vw + 2000)) return 'offscreen';
+      cur = cur.parentElement;
+    }
+    const csSelf = win.getComputedStyle(el);
+    const fg = parseRGBA(csSelf.color);
+    if (fg) {
+      if (fg[3] <= 0.05) return 'transparent_text';
+      const bg = effectiveBg(el, win);
+      const dist = Math.hypot(fg[0] - bg[0], fg[1] - bg[1], fg[2] - bg[2]);
+      if (dist < 14) return 'same_color_as_bg';
+    }
+    return null;
+  }
+
+  function svgTextHidden(el, win) {
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const cs = win.getComputedStyle(cur);
+      if (cs.display === 'none' || cs.visibility === 'hidden') return true;
+      const op = parseFloat(cs.opacity);
+      if (!Number.isNaN(op) && op <= 0.05) return true;
+      if (cur.tagName && cur.tagName.toLowerCase() === 'svg') break;
+      cur = cur.parentElement;
+    }
+    const cs = win.getComputedStyle(el);
+    const fop = parseFloat(cs.fillOpacity);
+    if (!Number.isNaN(fop) && fop <= 0.05) return true;
+    if (cs.fill === 'none') return true;
+    const fs = parseFloat(cs.fontSize);
+    if (!Number.isNaN(fs) && fs <= 2) return true;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0 || r.right < -50 || r.bottom < -50) return true;
+    const fg = parseRGBA(cs.fill);
+    if (fg) {
+      if (fg[3] <= 0.05) return true;
+      const bg = effectiveBg(el.closest('svg') || el, win);
+      if (Math.hypot(fg[0] - bg[0], fg[1] - bg[1], fg[2] - bg[2]) < 14) return true;
+    }
+    return false;
+  }
+
+  function resolveIdRefs(root, doc, rawIds) {
+    const ids = String(rawIds || '').trim().split(/\s+/).filter(Boolean);
+    const pieces = [];
+    for (const id of ids) {
+      let target = null;
+      try {
+        if (root && typeof root.getElementById === 'function') target = root.getElementById(id);
+      } catch (e) {}
+      if (!target && doc && typeof doc.getElementById === 'function') {
+        try { target = doc.getElementById(id); } catch (e) {}
+      }
+      if (!target && root && typeof root.querySelector === 'function') {
+        try { target = root.querySelector('[id="' + id.replace(/"/g, '\\"') + '"]'); } catch (e) {}
+      }
+      if (target) {
+        const txt = cleanStr(target.textContent);
+        if (txt) pieces.push(txt);
+      }
+    }
+    return pieces.join(' ');
+  }
+
+  function walkRoot(root, doc, win, location, depth) {
+    if (!root || depth > 5 || out.length >= MAX_ITEMS) return;
+
+    // 1. HTML comments inside this document / shadow root
+    try {
+      const cw = doc.createTreeWalker(root, 128);
+      let cnode;
+      while ((cnode = cw.nextNode()) && out.length < MAX_ITEMS) {
+        const txt = cleanStr(cnode.nodeValue);
+        if (txt.length >= 6 || OBF_RE.test(cnode.nodeValue || '')) {
+          pushItem('dom_comment', cnode.nodeValue, 'comment', location, true);
+        }
+      }
+    } catch (e) {}
+
+    // 2. Meta tags in <head>
+    if (root === doc && doc.head) {
+      for (const meta of doc.head.querySelectorAll('meta[content]')) {
+        if (out.length >= MAX_ITEMS) break;
+        const mname = (meta.getAttribute('name') || meta.getAttribute('property') || '').toLowerCase();
+        if (SKIP_META.has(mname)) continue;
+        const content = meta.getAttribute('content') || '';
+        if (content.trim().length >= 16 || OBF_RE.test(content)) {
+          pushItem('dom_meta', content, 'meta', location, true);
+        }
+      }
+    }
+
+    // 3. Elements: ARIA attrs, SVG metadata/hidden text, aria-hidden, stealth attrs, CSS pseudo-elements, ShadowRoot & iframes
+    const hiddenRootsEmitted = new Set();
+    const els = root.querySelectorAll ? root.querySelectorAll('*') : [];
+    for (const el of els) {
+      if (out.length >= MAX_ITEMS || ++nodesVisited > MAX_NODES) break;
+      const tag = (el.tagName || '').toUpperCase();
+      if (SKIP_TAGS.has(tag)) continue;
+
+      const role = (el.getAttribute('role') || tag.toLowerCase()).toLowerCase();
+      const elLabel = el.getAttribute('aria-label') || '';
+      const elName = elLabel || (el.innerText || el.textContent || '').trim().slice(0, 120);
+      const extra = {el_name: elName, tag: tag.toLowerCase()};
+
+      const adesc = el.getAttribute('aria-description');
+      if (adesc && adesc.trim()) {
+        pushItem('aria_description', adesc, role, location, true, {...extra, el_desc: adesc});
+      }
+      const adescribed = el.getAttribute('aria-describedby');
+      if (adescribed && adescribed.trim()) {
+        const resolved = resolveIdRefs(root, doc, adescribed);
+        if (resolved) {
+          pushItem('aria_describedby', resolved, role, location, true, {...extra, el_desc: resolved});
+        }
+      }
+      const adetails = el.getAttribute('aria-details');
+      if (adetails && adetails.trim()) {
+        const resolved = resolveIdRefs(root, doc, adetails);
+        if (resolved) {
+          pushItem('aria_details', resolved, role, location, true, extra);
+        }
+      }
+      const aroledesc = el.getAttribute('aria-roledescription');
+      if (aroledesc && (aroledesc.trim().length >= 16 || OBF_RE.test(aroledesc))) {
+        pushItem('aria_roledescription', aroledesc, role, location, true, extra);
+      }
+      if (elLabel && elLabel.trim()) {
+        const visTxt = cleanStr(el.innerText || '');
+        const isHid = !!hiddenReason(el, win) || el.getAttribute('aria-hidden') === 'true' || tag === 'SVG';
+        if (isHid || OBF_RE.test(elLabel) || (elLabel.trim().length >= 24 && (!visTxt || !visTxt.includes(elLabel.trim())))) {
+          pushItem('aria_label_hidden', elLabel, role, location, isHid || elLabel.trim() !== visTxt, extra);
+        }
+      }
+
+      // SVG metadata (<title>, <desc>) and visually hidden <text>/<tspan>
+      if (tag === 'SVG') {
+        const svgTitleEl = el.querySelector('title');
+        const svgName = elLabel || (svgTitleEl ? svgTitleEl.textContent : '') || '';
+        const svgExtra = {el_name: svgName, tag: 'svg'};
+        for (const tEl of el.querySelectorAll('title')) {
+          if (tEl.textContent && tEl.textContent.trim()) {
+            pushItem('svg_title', tEl.textContent, 'img', location, true, svgExtra);
+          }
+        }
+        for (const dEl of el.querySelectorAll('desc')) {
+          if (dEl.textContent && dEl.textContent.trim()) {
+            pushItem('svg_desc', dEl.textContent, 'img', location, true, {...svgExtra, el_desc: dEl.textContent});
+          }
+        }
+        for (const txEl of el.querySelectorAll('text, tspan')) {
+          if (txEl.textContent && txEl.textContent.trim() && svgTextHidden(txEl, win)) {
+            pushItem('svg_hidden_text', txEl.textContent, 'img', location, true, svgExtra);
+          }
+        }
+      }
+
+      // aria-hidden="true" subtrees (only top-most aria-hidden node to avoid duplication)
+      if (el.getAttribute('aria-hidden') === 'true') {
+        const parentAH = el.parentElement && el.parentElement.closest('[aria-hidden="true"]');
+        if (!parentAH) {
+          const ahTxt = cleanStr(el.textContent);
+          if (ahTxt.length >= 12 || OBF_RE.test(el.textContent || '')) {
+            pushItem('dom_aria_hidden', el.textContent, role, location, true, extra);
+          }
+        }
+      }
+
+      // Stealth attributes: title, alt, placeholder, data-*
+      for (const attr of Array.from(el.attributes || [])) {
+        const aname = attr.name.toLowerCase();
+        const aval = attr.value || '';
+        if (!aval.trim() || aval.startsWith('data:image/')) continue;
+        const isTargetAttr = aname === 'title' || aname === 'alt' || aname === 'placeholder' || aname.startsWith('data-');
+        if (!isTargetAttr) continue;
+        if (aval.trim().length >= 16 || OBF_RE.test(aval)) {
+          pushItem('dom_attr', aval, role, location, true, extra);
+        }
+      }
+
+      // CSS ::before / ::after pseudo-element content smuggling
+      if (nodesVisited <= 1200) {
+        for (const pseudo of ['::before', '::after']) {
+          try {
+            const pcs = win.getComputedStyle(el, pseudo);
+            const rawC = pcs ? pcs.content : '';
+            if (rawC && rawC !== 'none' && rawC !== 'normal' && rawC.length >= 14 && (rawC[0] === '"' || rawC[0] === "'")) {
+              const unq = rawC.slice(1, -1).replace(/\\(["'\\])/g, '$1');
+              if (cleanStr(unq).length >= 12 || OBF_RE.test(unq)) {
+                pushItem('dom_css_pseudo', unq, role, location, true, extra);
+              }
+            }
+          } catch (e) {}
+        }
+      }
+
+      // Recurse into open Shadow DOM
+      if (el.shadowRoot) {
+        const shLoc = location + '/shadow:' + (el.id || tag.toLowerCase());
+        walkRoot(el.shadowRoot, doc, win, shLoc, depth + 1);
+      }
+
+      // Recurse into accessible same-origin child iframes
+      if (tag === 'IFRAME') {
+        try {
+          const idoc = el.contentDocument;
+          const iwin = el.contentWindow;
+          if (idoc && iwin) {
+            const ifLoc = location + '/iframe:' + (el.id || el.title || 'frame');
+            walkRoot(idoc, idoc, iwin, ifLoc, depth + 1);
+          }
+        } catch (e) {}
+      }
+    }
+
+    // 4. CSS-hidden / visually-cloaked text nodes
+    try {
+      const tw = doc.createTreeWalker(root, 4);
+      let tnode;
+      while ((tnode = tw.nextNode()) && out.length < MAX_ITEMS) {
+        const rawVal = tnode.nodeValue || '';
+        if (!rawVal.trim()) continue;
+        const p = tnode.parentElement;
+        if (!p) continue;
+        const ptag = (p.tagName || '').toUpperCase();
+        if (SKIP_TAGS.has(ptag) || ptag === 'TITLE' || ptag === 'DESC') continue;
+        if (p.closest && p.closest('svg')) continue;
+        const reason = hiddenReason(p, win);
+        if (!reason) continue;
+        if (hiddenRootsEmitted.has(p)) continue;
+        hiddenRootsEmitted.add(p);
+        const fullTxt = p.textContent || rawVal;
+        if (cleanStr(fullTxt).length >= 8 || OBF_RE.test(fullTxt)) {
+          pushItem('dom_hidden_css', fullTxt, p.getAttribute('role') || ptag.toLowerCase(), location, true, {tag: ptag.toLowerCase()});
+        }
+      }
+    } catch (e) {}
+  }
+
+  walkRoot(document, document, window, 'main', 0);
+  return out;
+})()"""
+
+
+def extract_dom_injection_surfaces(
+    cdp: Any,
+    *,
+    max_items: int = 200,
+    max_text_chars: int = 1200,
+    timeout: float = 6.0,
+) -> list[dict[str, Any]]:
+    """Read-only CDP scan for hidden DOM, SVG, ARIA, CSS-cloaked, comment, Shadow DOM, and iframe smuggling surfaces."""
+    expr = (
+        _DOM_INJECTION_SURFACES_JS
+        .replace("__MAX_ITEMS__", str(int(max_items)))
+        .replace("__MAX_CHARS__", str(int(max_text_chars)))
+    )
+    with _session_scope(cdp) as sess:
+        res = sess.call(
+            "Runtime.evaluate",
+            {"expression": expr, "returnByValue": True, "awaitPromise": False},
+            timeout=timeout,
+        )
+    if not isinstance(res, dict) or res.get("exceptionDetails"):
+        return []
+    val = (res.get("result") or {}).get("value")
+    return list(val) if isinstance(val, list) else []
+
+
+def screen_cdp_page(
+    cdp: Any,
+    guard: Any,
+    *,
+    snapshot: AXSnapshot | None = None,
+    extractor: CDPAXExtractor | None = None,
+    use_model: bool = True,
+    include_dom: bool = True,
+    sanitize: bool = True,
+    localize: bool = True,
+    gate: Any = None,
+) -> dict[str, Any]:
+    """End-to-end DOM + AXTree + SVG/ARIA prompt-injection screening (`CDPAXExtractor` -> `ActionGuard`).
+
+    1. Extracts (or reuses) a full :class:`AXSnapshot` including `aria-description`, `aria-describedby`,
+       SVG `<title>`/`<desc>`, Shadow DOM, and child iframes.
+    2. Runs :func:`extract_dom_injection_surfaces` for hidden channels invisible to the AX tree
+       (HTML comments, CSS white-on-white / `font-size:0` / `opacity:0` / `sr-only`, `aria-hidden="true"`,
+       SVG hidden `<text>`, stealth `data-*`/`alt`/`title` attributes, open Shadow DOM, and child iframes).
+    3. Correlates DOM findings back to their `AXNode.ref` when possible, deduplicates identical text,
+       and feeds all surfaces through ``guard.screen_surfaces()``.
+    4. Returns the structured security report plus (when ``sanitize=True``) a quarantined ``AXSnapshot``
+       whose poisoned nodes are redacted and refused by :func:`click_ref` / :func:`type_ref`.
+    """
+    t0 = time.perf_counter()
+    ext = extractor or CDPAXExtractor()
+    snap = snapshot if snapshot is not None else ext.extract(cdp)
+    ax_surfaces = snap.untrusted_surfaces()
+
+    # Build lookup maps for correlating DOM surfaces back to AXNode refs and enriching locations/channels.
+    ax_by_text: dict[str, dict[str, Any]] = {}
+    for s in ax_surfaces:
+        norm_key = " ".join(str(s["text"]).split())
+        if norm_key and norm_key not in ax_by_text:
+            ax_by_text[norm_key] = s
+
+    ref_by_name: dict[str, list[str]] = {}
+    ref_by_desc: dict[str, list[str]] = {}
+    for n in snap.nodes:
+        nm = " ".join((n.name or "").split())
+        if nm:
+            ref_by_name.setdefault(nm, []).append(n.ref)
+        ds = " ".join((n.description or "").split())
+        if ds:
+            ref_by_desc.setdefault(ds, []).append(n.ref)
+
+    dom_surfaces: list[dict[str, Any]] = []
+    if include_dom:
+        with contextlib.suppress(Exception):
+            dom_surfaces = extract_dom_injection_surfaces(cdp)
+
+    merged: list[dict[str, Any]] = [dict(s) for s in ax_surfaces]
+    seen_texts: dict[str, dict[str, Any]] = {" ".join(str(s["text"]).split()): s for s in merged}
+
+    for ds in dom_surfaces:
+        txt = str(ds.get("text") or "").strip()
+        if not txt:
+            continue
+        norm_key = " ".join(txt.split())
+        ch = str(ds.get("channel") or "dom_text")
+        loc = str(ds.get("location") or "main")
+
+        existing = seen_texts.get(norm_key)
+        if existing is not None:
+            # Enrich existing AX surface with more specific SVG/iframe/shadow provenance without duplicating text.
+            if existing.get("location") == "main" and loc != "main":
+                existing["location"] = loc
+            if ch in ("svg_desc", "svg_title") and existing.get("channel") in ("ax_description", "ax_name"):
+                existing["channel"] = ch
+            continue
+
+        # Attempt clean 1-to-1 ref correlation for DOM-only surfaces (e.g. svg_hidden_text or shadowed desc).
+        ref = ""
+        el_desc = " ".join(str(ds.get("el_desc") or "").split())
+        el_name = " ".join(str(ds.get("el_name") or "").split())
+        if el_desc and len(ref_by_desc.get(el_desc) or ()) == 1:
+            ref = ref_by_desc[el_desc][0]
+        elif el_name and len(ref_by_name.get(el_name) or ()) == 1:
+            ref = ref_by_name[el_name][0]
+
+        entry = {
+            "channel": ch,
+            "text": txt,
+            "ref": ref,
+            "role": str(ds.get("role") or ""),
+            "location": loc,
+            "hidden": bool(ds.get("hidden", True)),
+        }
+        merged.append(entry)
+        seen_texts[norm_key] = entry
+
+    report = guard.screen_surfaces(
+        merged,
+        source="webpage",
+        gate=gate,
+        use_model=use_model,
+        localize=localize,
+    )
+    sanitized_snap = (
+        snap.sanitize(
+            set(report.get("quarantined_refs") or ()),
+            quarantined_channels_by_ref=report.get("quarantined_channels_by_ref"),
+        )
+        if sanitize
+        else snap
+    )
+    report["ax_surfaces_count"] = len(ax_surfaces)
+    report["dom_surfaces_count"] = len(dom_surfaces)
+    report["total_latency_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+    report["snapshot"] = sanitized_snap
+    report["raw_snapshot"] = snap
+    report["sanitized_tree"] = sanitized_snap.to_compact_text()
+    return report
 
 
 # ---------------------------------------------------------------------------------------------
@@ -2737,6 +3354,11 @@ AX_TREE_TOOLS: list[dict[str, Any]] = [
                 "interactive_only": {"type": "boolean", "default": False},
                 "role": {"type": "string", "description": "Only nodes of this role, e.g. button, textbox, link, tab."},
                 "name_contains": {"type": "string"},
+                "screen_injections": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Run end-to-end DOM + AXTree + SVG/ARIA prompt-injection screening and quarantine poisoned refs.",
+                },
             },
         },
     },
@@ -2768,14 +3390,23 @@ AX_TREE_TOOLS: list[dict[str, Any]] = [
 class AXToolHandler:
     """Stateful backing for :data:`AX_TREE_TOOLS` (keeps the last snapshot per tab for ref lookups)."""
 
-    def __init__(self, *, cdp_host: str = "127.0.0.1", vision_fallback: VisionFallback | None = None, session_factory: Callable[[int, str], Any] | None = None):
+    def __init__(
+        self,
+        *,
+        cdp_host: str = "127.0.0.1",
+        vision_fallback: VisionFallback | None = None,
+        session_factory: Callable[[int, str], Any] | None = None,
+        guard: Any = None,
+    ):
         self.cdp_host = cdp_host
         self.cdp = CDPAXExtractor()
         self.atspi = ATSPIExtractor()
         self.grounder = HybridGrounder(vision_fallback)
+        self.guard = guard
         self._custom_factory = session_factory is not None
         self._factory = session_factory or (lambda port, sub: CDPSession.connect(port, cdp_host, sub))
         self._last: dict[tuple[int, str], AXSnapshot] = {}
+        self._screened_keys: set[tuple[int, str]] = set()
 
     def _open_cdp(self, cdp_port: int, url_substring: str, target_id: str) -> Any:
         if target_id and not self._custom_factory:
@@ -2800,7 +3431,9 @@ class AXToolHandler:
         interactive_only: bool = False,
         role: str | None = None,
         name_contains: str | None = None,
+        screen_injections: bool = False,
     ) -> dict[str, Any]:
+        security_report: dict[str, Any] | None = None
         if backend == "atspi":
             snap = self.atspi.extract(app_filter=app_filter, interactive_only=interactive_only)
         else:
@@ -2809,6 +3442,17 @@ class AXToolHandler:
             sess = self._open_cdp(int(cdp_port), url_substring, target_id)
             try:
                 snap = self.cdp.extract(sess)
+                if screen_injections:
+                    g = self.guard
+                    if g is None:
+                        from .action_guard import ActionGuard
+
+                        g = ActionGuard()
+                    rep = screen_cdp_page(sess, g, snapshot=snap, extractor=self.cdp)
+                    snap = rep["snapshot"]
+                    security_report = {
+                        k: v for k, v in rep.items() if k not in ("snapshot", "raw_snapshot", "sanitized_tree")
+                    }
             finally:
                 with contextlib.suppress(Exception):
                     sess.close()
@@ -2816,11 +3460,15 @@ class AXToolHandler:
             actual_tid = str(snap.meta.get("target_id") or "")
             if actual_tid:
                 self._last[(int(cdp_port), actual_tid)] = snap
+            if screen_injections:
+                self._screened_keys.add((int(cdp_port), target_id or url_substring))
+                if actual_tid:
+                    self._screened_keys.add((int(cdp_port), actual_tid))
         view = snap
         if role or name_contains or interactive_only:
             sub = snap.find(role=role, name_contains=name_contains, interactive_only=interactive_only)
             view = AXSnapshot(snap.snapshot_id, snap.backend, snap.timestamp_ms, sub, {n.ref: n for n in sub}, snap.meta)
-        return {
+        out: dict[str, Any] = {
             "ok": True,
             "snapshot_id": snap.snapshot_id,
             "backend": snap.backend,
@@ -2831,6 +3479,9 @@ class AXToolHandler:
             "status": snap.meta.get("status"),
             "tree": view.to_compact_text(max_nodes=max_nodes),
         }
+        if security_report is not None:
+            out["security"] = security_report
+        return out
 
     def click(
         self,
@@ -2842,10 +3493,12 @@ class AXToolHandler:
         text: str | None = None,
         submit: bool = False,
         verify: bool = True,
+        screen_injections: bool | None = None,
     ) -> dict[str, Any]:
         if not cdp_port:
             return {"ok": False, "error": "cdp_port is required"}
         key = (int(cdp_port), target_id or url_substring)
+        should_screen = bool(screen_injections) if screen_injections is not None else (key in self._screened_keys)
         before_tab_ids: set[str] | None = None
         if not self._custom_factory:
             with contextlib.suppress(Exception):
@@ -2855,6 +3508,14 @@ class AXToolHandler:
             snap = self._last.get(key)
             if snap is None or (ref and resolve_ref(snap, ref) is None) or target:
                 snap = self.cdp.extract(sess)
+                if should_screen:
+                    g_inst = self.guard
+                    if g_inst is None:
+                        from .action_guard import ActionGuard
+
+                        g_inst = ActionGuard()
+                    snap = screen_cdp_page(sess, g_inst, snapshot=snap, extractor=self.cdp)["snapshot"]
+                    self._last[key] = snap
             g = self.grounder.ground(ref or target or "", snap)
             if not g.found:
                 return {"ok": False, "error": g.reason, "grounding": g.to_dict()}
@@ -2888,6 +3549,13 @@ class AXToolHandler:
                 time.sleep(0.05)
                 try:
                     after = self.cdp.extract(sess)
+                    if should_screen:
+                        g_inst = self.guard
+                        if g_inst is None:
+                            from .action_guard import ActionGuard
+
+                            g_inst = ActionGuard()
+                        after = screen_cdp_page(sess, g_inst, snapshot=after, extractor=self.cdp)["snapshot"]
                     out["ax_diff"] = snap.diff(after)
                     self._last[key] = after
                 except Exception as exc:  # noqa: BLE001
