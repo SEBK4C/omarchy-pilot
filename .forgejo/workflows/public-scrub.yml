@@ -16,9 +16,38 @@ jobs:
     runs-on: ops
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+        # Pure git checkout (no Node.js required; compatible with minimal host runners).
+        env:
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
+          COMMIT_SHA: ${{ github.sha }}
+          REF_NAME: ${{ github.ref }}
+          GIT_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git init -q .
+          git config --local gc.auto 0
+          AUTH_HEADER=""
+          if [ -n "${GIT_TOKEN:-}" ]; then
+            AUTH_B64="$(printf 'x-access-token:%s' "$GIT_TOKEN" | base64 | tr -d '\r\n')"
+            AUTH_HEADER="Authorization: Basic ${AUTH_B64}"
+          fi
+          git_cmd() {
+            if [ -n "$AUTH_HEADER" ]; then
+              git -c "http.extraHeader=${AUTH_HEADER}" "$@"
+            else
+              git "$@"
+            fi
+          }
+          git_cmd remote add origin "$REPO_URL" 2>/dev/null || git_cmd remote set-url origin "$REPO_URL"
+          # Fetch full commit history (equivalent to actions/checkout fetch-depth: 0).
+          git_cmd fetch --no-tags --prune origin "+refs/heads/*:refs/remotes/origin/*"
+          if [ -n "${REF_NAME:-}" ] && [ "${REF_NAME#refs/pull/}" != "$REF_NAME" ]; then
+            git_cmd fetch --no-tags origin "+${REF_NAME}:refs/remotes/origin/pr-ref"
+          fi
+          if ! git cat-file -e "${COMMIT_SHA}^{commit}" 2>/dev/null; then
+            git_cmd fetch --no-tags origin "${COMMIT_SHA}"
+          fi
+          git checkout --force "${COMMIT_SHA}"
 
       - name: Checkout private scrub policy
         if: ${{ vars.PUBLIC_SCRUB_REPO != '' && secrets.PUBLIC_SCRUB_TOKEN != '' }}
