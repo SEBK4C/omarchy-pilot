@@ -275,14 +275,26 @@ PROFILES: dict[str, HarnessProfile] = {
 
 
 def get_chromium_title(pilot: OmarchyPilot) -> tuple[str, str]:
-    """Return (raw_window_title, normalized_wiki_title) for Chromium on target host."""
+    """Return (raw_window_title, normalized_wiki_title) for the Wikipedia Chromium window on target host.
+
+    Skips password managers (e.g. 1Password in Chrome) and prefers explicit Wikipedia/chromium windows.
+    """
     info = pilot.remote.call({"op": "info"})
-    for c in info.get("clients", []):
+    clients = info.get("clients", [])
+    best_fallback: tuple[str, str] | None = None
+    for c in clients:
         cls = (c.get("class") or "").lower()
-        if "chrom" in cls:
-            raw = str(c.get("title") or "")
+        raw = str(c.get("title") or "")
+        low = raw.lower()
+        if "1password" in low or "bitwarden" in low or "keepass" in low:
+            continue
+        if "chrom" not in cls:
+            continue
+        if "wikipedia" in low:
             return raw, FastWikiClient.normalize_title(raw)
-    return "", ""
+        if best_fallback is None or cls == "chromium":
+            best_fallback = (raw, FastWikiClient.normalize_title(raw))
+    return best_fallback if best_fallback is not None else ("", "")
 
 
 WIKI_IGNORE_TITLES = ["en.wikipedia.org/", "http://", "https://", "untitled", "new tab"]
@@ -565,24 +577,40 @@ def _locate_and_click_wiki_link(
     }
 
 
-def _find_jump_to_anchor(pilot: OmarchyPilot, anchor: str) -> float:
-    """Jump to Home first, use Ctrl+F to scroll to the first prose match, then close Find bar."""
+def _find_jump_to_anchor(pilot: OmarchyPilot, anchor: str, *, clear_selection: bool = True) -> float:
+    """Jump to Home first, use Ctrl+F to scroll to the first prose match, close Find bar, and clear highlight."""
     t0 = time.perf_counter()
     query = anchor[:32]
     if getattr(pilot, "async_audit", False) and hasattr(pilot, "emit_action_toast"):
         pilot.emit_action_toast("Find on page", f"Home + Ctrl+F '{query}'", kind="key", icon="⌘", now=False)
+    # Typing into Chromium's Find bar already scrolls to match #1; pressing Return would skip past match #1!
     pilot.act(
         [
             {"do": "key", "key": "Home", "after_s": 0.03},
             {"do": "key", "key": "f", "mods": ["ctrl"], "after_s": 0.04},
-            {"do": "type", "text": query, "after_s": 0.05},
-            {"do": "key", "key": "Return", "after_s": 0.04},
+            {"do": "type", "text": query, "after_s": 0.08},
             {"do": "key", "key": "Escape"},
         ],
         window_scope="chromium",
         focus=True,
         park=False,
     )
+    if clear_selection:
+        # Click neutral top-left gutter inside the Chromium viewport to clear Chromium's blue Find selection
+        # so plain-text matches don't look like blue hyperlinks to vision grounding or blue-pixel snapping.
+        info = pilot.remote.call({"op": "info"})
+        clients = info.get("clients", [])
+        reg, _ = pilot._resolve_window_region(clients, "chromium")
+        if reg and reg[2] > 200 and reg[3] > 200:
+            scale = float(pilot.remote.monitor.get("scale", 1.0)) or 1.0
+            gx = int(round((reg[0] + 18) * scale))
+            gy = int(round((reg[1] + 150) * scale))
+            pilot.act(
+                [{"do": "click", "x": gx, "y": gy, "double": False}],
+                window_scope="chromium",
+                clients=clients,
+                park=False,
+            )
     time.sleep(0.08)
     return (time.perf_counter() - t0) * 1000.0
 

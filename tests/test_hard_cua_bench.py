@@ -1085,6 +1085,48 @@ def test_surf_wikipedia_cdp_backup_click_fallback_and_stack_backtrack(monkeypatc
     assert res["path"] == ["Start", "DeadEnd", "Start", "Goal"]
 
 
+def test_visible_clients_for_capture_isolates_off_workspace_password_manager():
+    from omarchy_pilot.controller import OmarchyPilot
+
+    clients = [
+        {"address": "0x1", "class": "google-chrome", "title": "1Password - Google Chrome", "workspace": 11},
+        {"address": "0x2", "class": "chromium", "title": "Jet ski - Wikipedia - Chromium", "workspace": 1},
+        {"address": "0x3", "class": "ghostty", "title": "Terminal", "workspace": 1},
+    ]
+    # Scoped to chromium on workspace 1: excludes off-workspace 1Password on workspace 11
+    vis_ws1 = OmarchyPilot._visible_clients_for_capture(clients, window_scope="chromium")
+    assert [c["address"] for c in vis_ws1] == ["0x2", "0x3"]
+
+    # Full-screen capture while 1Password is active on workspace 11: MUST include 1Password
+    vis_ws11 = OmarchyPilot._visible_clients_for_capture(clients, active_addr="0x1")
+    assert [c["address"] for c in vis_ws11] == ["0x1"]
+
+    # Fail-safe: any client without workspace metadata is always kept
+    unknown_ws = [{"address": "0x9", "class": "1password", "title": "1Password"}] + clients
+    vis_fail_safe = OmarchyPilot._visible_clients_for_capture(unknown_ws, window_scope="chromium")
+    assert "0x9" in [c["address"] for c in vis_fail_safe]
+
+
+def test_wiki_surf_get_chromium_title_skips_password_managers():
+    from bench.wiki_surf.runner import get_chromium_title
+
+    class _FakeRemote:
+        def call(self, payload):
+            return {
+                "clients": [
+                    {"class": "google-chrome", "title": "1Password - Google Chrome", "workspace": 11},
+                    {"class": "chromium", "title": "Jet ski - Wikipedia - Chromium", "workspace": 1},
+                ]
+            }
+
+    class _FakePilot:
+        remote = _FakeRemote()
+
+    raw, norm = get_chromium_title(_FakePilot())  # type: ignore[arg-type]
+    assert "1Password" not in raw
+    assert norm == "Jet ski"
+
+
 def test_hard_bench_offline_tasks_pass(tmp_path: Path):
     """Run all offline Chromium + engine tasks from hard_bench cleanly."""
     payload = hard_bench.run_hard_suite(

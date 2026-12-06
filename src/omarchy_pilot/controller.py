@@ -1232,6 +1232,37 @@ class OmarchyPilot:
                     return [lx, ly, lw, lh], (int(round(lx * scale)), int(round(ly * scale)))
         return None, (0, 0)
 
+    @staticmethod
+    def _visible_clients_for_capture(
+        clients: list[dict[str, Any]],
+        *,
+        window_scope: str | None = None,
+        active_addr: str | None = None,
+        workspace: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Filter clients to only those on the captured workspace (fail-safe: keep clients with no workspace)."""
+        if not clients:
+            return []
+        target_ws: int | None = int(workspace) if workspace is not None else None
+        if target_ws is None and window_scope:
+            needle = window_scope.strip().lower()
+            for c in clients:
+                hay = f"{c.get('class', '')} {c.get('title', '')}".lower()
+                if needle in hay and c.get("workspace") is not None:
+                    target_ws = int(c["workspace"])
+                    break
+        if target_ws is None and active_addr:
+            for c in clients:
+                if c.get("address") == active_addr and c.get("workspace") is not None:
+                    target_ws = int(c["workspace"])
+                    break
+        if target_ws is None:
+            return list(clients)
+        return [
+            c for c in clients
+            if c.get("workspace") is None or int(c["workspace"]) == target_ws
+        ]
+
     def _pre_scrub(
         self,
         raw_img: Image.Image,
@@ -1240,12 +1271,17 @@ class OmarchyPilot:
         clients: list[dict[str, Any]],
         region_logical: list[int] | None,
         window_scope: str | None = None,
+        active_addr: str | None = None,
+        workspace: int | None = None,
         probe_phrases: list[str] | None = None,
     ) -> tuple[Image.Image, LocalPreRedactResult]:
         scale = float(self.remote.monitor.get("scale", 1.0)) or 1.0
         reg_off = (region_logical[0], region_logical[1]) if region_logical else (0, 0)
+        visible_clients = self._visible_clients_for_capture(
+            clients, window_scope=window_scope, active_addr=active_addr, workspace=workspace,
+        )
         scrub_kw: dict[str, Any] = dict(
-            clients=clients,
+            clients=visible_clients,
             region_offset=reg_off,
             scale=scale,
             cache_key=(window_scope or "").strip().lower() or "<screen>",
@@ -1329,9 +1365,18 @@ class OmarchyPilot:
                 scope_rect=scope_rect,
             )
         scrubbed_img, _pre_res = self._pre_scrub(
-            raw_img, step_id=step_id, clients=clients, region_logical=region_logical, window_scope=window_scope
+            raw_img,
+            step_id=step_id,
+            clients=clients,
+            region_logical=region_logical,
+            window_scope=window_scope,
+            active_addr=info.get("active"),
+            workspace=workspace,
         )
-        safe_img, audit = self.guard.inspect_and_redact(scrubbed_img, clients=clients if not window_scope else [])
+        visible_clients = self._visible_clients_for_capture(
+            clients, window_scope=window_scope, active_addr=info.get("active"), workspace=workspace,
+        )
+        safe_img, audit = self.guard.inspect_and_redact(scrubbed_img, clients=visible_clients if not window_scope else [])
         self.total_cost_usd += audit.cost_usd
         if audit.flagged:
             self.credential_alerts += 1
@@ -1523,11 +1568,20 @@ class OmarchyPilot:
             region=region_logical, fmt=self.capture_format, quality=self.capture_quality
         )
         scrubbed_img, pre_res = self._pre_scrub(
-            raw_img, step_id=step_id, clients=clients, region_logical=region_logical, window_scope=window_scope
+            raw_img,
+            step_id=step_id,
+            clients=clients,
+            region_logical=region_logical,
+            window_scope=window_scope,
+            active_addr=info.get("active"),
+            workspace=workspace,
+        )
+        visible_clients = self._visible_clients_for_capture(
+            clients, window_scope=window_scope, active_addr=info.get("active"), workspace=workspace,
         )
 
         box_img, mask_rect = self._mask_hud_overlay_for_box(scrubbed_img)
-        f_guard = self._guard_pool.submit(self.guard.inspect_and_redact, scrubbed_img, clients if not window_scope else [])
+        f_guard = self._guard_pool.submit(self.guard.inspect_and_redact, scrubbed_img, visible_clients if not window_scope else [])
         f_box = self._guard_pool.submit(self.backend.locate_box, box_img, target, box_cutoff)
         safe_img, audit = f_guard.result()
         box = f_box.result()
@@ -1661,16 +1715,20 @@ class OmarchyPilot:
             clients=clients,
             region_logical=region_logical,
             window_scope=window_scope,
+            workspace=workspace,
             probe_phrases=probe_phrases,
         )
         # SECURITY INVARIANT: never reuse raw JPEG bytes if local redaction masked any pixels!
         if pre_res.prevented:
             preencoded_data_url = None
 
+        visible_clients = self._visible_clients_for_capture(
+            clients, window_scope=window_scope, workspace=workspace,
+        )
         guard_future: Future = self._guard_pool.submit(
             self.guard.inspect_and_redact,
             scrubbed_img,
-            clients if not window_scope else [],
+            visible_clients if not window_scope else [],
             preencoded_data_url=preencoded_data_url,
         )
         return {
