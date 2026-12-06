@@ -202,7 +202,7 @@ class DesktopLocked(RuntimeError):
     """The desktop screen is locked; ask the human to unlock before automating."""
 
 
-AGENT_COLORS = ["#3B82F6", "#10B981", "#F59E0B", "#EC4899", "#8B5CF6", "#06B6D4", "#F97316", "#84CC16"]
+AGENT_COLORS = ["#1D54B5", "#15805B", "#C27803", "#D9411E", "#5A4CA8", "#1E6F8C", "#8F5B0A", "#3F6212"]
 
 _HUD_PHASE_LABELS: dict[str, str] = {
     "idle": "Idle",
@@ -944,7 +944,7 @@ class OmarchyPilot:
                 "steps": steps_out,
                 "metrics": metrics_out,
                 "agent": getattr(self, "agent_name", ""),
-                "agent_color": getattr(self, "agent_color", "#3B82F6"),
+                "agent_color": getattr(self, "agent_color", "#3B74D4"),
                 "show_pill": bool(show_pill),
                 "show_scope_border": bool(show_scope_border),
             }
@@ -1181,16 +1181,16 @@ class OmarchyPilot:
         now_ms = int(time.time() * 1000)
         kind_norm = str(kind or "info").strip().lower() or "info"
         default_colors = {
-            "info": "#3B82F6",
-            "click": "#3B82F6",
-            "type": "#8B5CF6",
-            "key": "#06B6D4",
-            "scroll": "#64748B",
-            "success": "#10B981",
-            "warn": "#F59E0B",
-            "warning": "#F59E0B",
-            "error": "#EF4444",
-            "secret": "#F59E0B",
+            "info": "#3B74D4",
+            "click": "#1D54B5",
+            "type": "#5A4CA8",
+            "key": "#1E6F8C",
+            "scroll": "#5F6A78",
+            "success": "#15805B",
+            "warn": "#C27803",
+            "warning": "#C27803",
+            "error": "#D9411E",
+            "secret": "#C27803",
         }
         toast: dict[str, Any] = {
             "id": uuid.uuid4().hex[:8],
@@ -1201,7 +1201,7 @@ class OmarchyPilot:
             "detail": _sanitize_hud_text(detail, secret=secret, max_len=96),
             "kind": kind_norm,
             "icon": str(icon or "")[:8],
-            "color": color or default_colors.get(kind_norm, "#3B82F6"),
+            "color": color or default_colors.get(kind_norm, "#3B74D4"),
         }
         with self._hud_lock:
             self._hud_toast = toast
@@ -1463,7 +1463,7 @@ class OmarchyPilot:
         x: int,
         y: int,
         label: str = "",
-        color: str = "#3B82F6",
+        color: str = "#3B74D4",
         *,
         meta: dict[str, Any] | None = None,
         now: bool = False,
@@ -1781,7 +1781,7 @@ class OmarchyPilot:
                     "x0": x0, "y0": y0, "x1": x1, "y1": y1,
                     "title": title or sid,
                     "explanation": note or target,
-                    "color": "#10B981",
+                    "color": "#15805B",
                     "box_is_dark": _box_mean_luminance(src_lum, lx0, ly0, lx1, ly1) < 110,
                     "show_crosshair": True,
                 }]
@@ -1800,7 +1800,7 @@ class OmarchyPilot:
                     "submit": bool(submit),
                     "kind": "double_click" if double else "click",
                 }
-                self.emit_click_ripple(cx, cy, label=title or sid, color="#3B82F6", meta=ripple_meta)
+                self.emit_click_ripple(cx, cy, label=title or sid, color="#3B74D4", meta=ripple_meta)
 
             burst: list[dict[str, Any]] = [{"do": "click", "x": cx, "y": cy, "double": double}]
             if type_text:
@@ -1822,7 +1822,7 @@ class OmarchyPilot:
 
         saved_boxes = [{
             "id": sid, "x0": lx0, "y0": ly0, "x1": lx1, "y1": ly1,
-            "title": title or sid, "explanation": "", "color": "#10B981", "show_crosshair": True,
+            "title": title or sid, "explanation": "", "color": "#15805B", "show_crosshair": True,
         }] if box.found else []
 
         def _finalize_audit():
@@ -1989,7 +1989,7 @@ class OmarchyPilot:
                         "x0": x0, "y0": y0, "x1": x1, "y1": y1,
                         "title": title or step_id,
                         "explanation": note or target,
-                        "color": "#10B981",
+                        "color": "#15805B",
                         "box_is_dark": _box_mean_luminance(safe_img, lx0, ly0, lx1, ly1) < 110,
                         "show_crosshair": True,
                     }]
@@ -2008,7 +2008,7 @@ class OmarchyPilot:
                         "submit": bool(submit),
                         "kind": action_kind,
                     }
-                    self.emit_click_ripple(cx, cy, label=title or step_id, color="#3B82F6", meta=ripple_meta)
+                    self.emit_click_ripple(cx, cy, label=title or step_id, color="#3B74D4", meta=ripple_meta)
 
                 burst: list[dict[str, Any]] = [{"do": "click", "x": cx, "y": cy, "double": double}]
                 if type_text:
@@ -2049,7 +2049,7 @@ class OmarchyPilot:
 
             saved_boxes = [{
                 "id": step_id, "x0": lx0, "y0": ly0, "x1": lx1, "y1": ly1,
-                "title": title or step_id, "explanation": "", "color": "#10B981", "show_crosshair": True,
+                "title": title or step_id, "explanation": "", "color": "#15805B", "show_crosshair": True,
             }] if box.found else []
 
             frame_extra = {
@@ -2414,7 +2414,7 @@ class OmarchyPilot:
                         "x0": x0, "y0": y0, "x1": x1, "y1": y1,
                         "title": c.get("title", "Key Point"),
                         "explanation": c.get("explanation", ""),
-                        "color": c.get("color", "#3B82F6"),
+                        "color": c.get("color", "#3B74D4"),
                         "box_is_dark": is_dark,
                         "loupe_path": loupe_path,
                         "confidence": round(box.confidence, 3),
@@ -2488,14 +2488,547 @@ class OmarchyPilot:
         return p
 
 
+_GALLERY_FONT_FILES = (
+    # (css family, weight, file) — only the faces the gallery actually sets, to keep the page light.
+    ("Bricolage Grotesque", 700, "BricolageGrotesque-Bold.ttf"),
+    ("Work Sans", 400, "WorkSans-Regular.ttf"),
+    ("Red Hat Mono", 400, "RedHatMono-Regular.ttf"),
+)
+
+
+def _gallery_font_faces() -> str:
+    """Inline the bundled OFL fonts as data: URIs so the gallery stays offline and self-contained.
+
+    Missing files are skipped silently; the CSS font stacks then fall back to the host/system faces.
+    """
+    global _GALLERY_FONT_CSS
+    if _GALLERY_FONT_CSS is not None:
+        return _GALLERY_FONT_CSS
+    font_dir = pathlib.Path(__file__).resolve().parent / "assets" / "fonts"
+    rules = []
+    for family, weight, fname in _GALLERY_FONT_FILES:
+        try:
+            data = (font_dir / fname).read_bytes()
+        except OSError:
+            continue
+        b64 = base64.b64encode(data).decode("ascii")
+        rules.append(
+            f"@font-face{{font-family:'{family}';font-style:normal;font-weight:{weight};font-display:swap;"
+            f"src:url(data:font/ttf;base64,{b64}) format('truetype');}}"
+        )
+    _GALLERY_FONT_CSS = "\n".join(rules)
+    return _GALLERY_FONT_CSS
+
+
+_GALLERY_FONT_CSS: str | None = None
+
+_GALLERY_TEMPLATE = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>__TITLE__</title>
+<style>
+__FONTS__
+  :root {
+    /* Host (T3) theme tokens win when present; Ulm instrument defaults otherwise. */
+    --g-fg: var(--foreground, #132238);
+    --g-muted: var(--muted-foreground, #4B5B70);
+    --g-rule: var(--border, #C5CBC2);
+    --g-radius: min(var(--radius, 4px), 4px);
+    /* Calibrated signal colours: fixed, so audit states read the same in every theme. */
+    --sig-cobalt: #3B74D4;
+    --sig-optical: #1D54B5;
+    --sig-emerald: #15805B;
+    --sig-ochre: #C27803;
+    --sig-vermilion: #D9411E;
+    --sig-vermilion-fill: #C43A19; /* text-bearing vermilion fill, white ink clears 4.5:1 */
+    --well: #132238;
+    --well-rule: #2B4162;
+    --ink: #F2F4F0;
+    --font-display: 'Bricolage Grotesque', var(--font-sans, system-ui), sans-serif;
+    --font-body: 'Work Sans', var(--font-sans, system-ui), sans-serif;
+    --font-data: 'Red Hat Mono', var(--font-mono, ui-monospace), monospace;
+    --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: var(--font-body);
+    font-synthesis: none;
+    color: var(--g-fg);
+    -webkit-font-smoothing: antialiased;
+  }
+  ::selection { background: rgba(59, 116, 212, 0.28); }
+  .g { display: flex; flex-direction: column; gap: 16px; width: 100%; min-width: 0; }
+  .num, .data { font-family: var(--font-data); font-variant-numeric: tabular-nums; }
+
+  /* Header */
+  .g-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px 24px; flex-wrap: wrap; }
+  .g-titles { min-width: 0; flex: 1 1 320px; }
+  .g-title {
+    margin: 0; font-family: var(--font-display); font-weight: 700;
+    font-size: 21px; line-height: 1.2; letter-spacing: -0.012em; text-wrap: balance;
+  }
+  .meta-strip { display: none; margin: 4px 0 0; font-size: 13px; line-height: 1.45; color: var(--g-muted); }
+  .meta-strip.visible { display: block; }
+  .meta-strip .goal { color: var(--g-fg); }
+  .meta-strip .crumbs::before { content: ""; display: inline-block; width: 1px; height: 11px; margin: 0 10px -1px; background: var(--g-rule); }
+  .meta-strip .crumbs:empty::before, .meta-strip .goal:empty + .crumbs::before { display: none; }
+  .audit-sum { margin: 2px 0 0; font-size: 13px; color: var(--g-muted); display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+  .pip { display: inline-block; width: 8px; height: 8px; border-radius: 1px; background: var(--sig-emerald); flex: none; }
+  .pip.alert { background: var(--sig-vermilion); }
+
+  /* Viewer: instrument well + viewfinder registration brackets + audit strip */
+  .viewer { margin: 0; }
+  .well {
+    background: var(--well); border: 1px solid var(--well-rule);
+    border-radius: var(--g-radius) var(--g-radius) 0 0; overflow: hidden;
+  }
+  /* Readouts live in the well's own band so they never cover the evidence. */
+  .well-head {
+    display: flex; justify-content: space-between; align-items: baseline; gap: 12px;
+    padding: 7px 14px; border-bottom: 1px solid var(--well-rule); color: #BCC6D2; font-size: 12px;
+  }
+  .well-head .counter { color: var(--ink); font-size: 13px; letter-spacing: 0.02em; }
+  .frame {
+    position: relative; padding: 14px; aspect-ratio: 16 / 10; max-height: 520px; margin: 0 auto;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .frame img { display: block; width: 100%; height: 100%; object-fit: contain; }
+  .frame .empty { color: #BCC6D2; font-size: 14px; max-width: 40ch; text-align: center; line-height: 1.5; padding: 16px; }
+  .vf { position: absolute; inset: 5px; pointer-events: none; transition: inset 280ms var(--ease-out); }
+  .vf.hunt { inset: 0; transition: none; }
+  .vf i {
+    position: absolute; width: 22px; height: 22px; border: 0 solid var(--ink);
+    filter: drop-shadow(0 0 1px rgba(10, 18, 32, 0.95));
+  }
+  .vf i:nth-child(1) { top: 0; left: 0; border-top-width: 2px; border-left-width: 2px; }
+  .vf i:nth-child(2) { top: 0; right: 0; border-top-width: 2px; border-right-width: 2px; }
+  .vf i:nth-child(3) { bottom: 0; left: 0; border-bottom-width: 2px; border-left-width: 2px; }
+  .vf i:nth-child(4) { bottom: 0; right: 0; border-bottom-width: 2px; border-right-width: 2px; }
+  .viewer.flagged .vf i { border-color: var(--sig-vermilion); }
+  .audit-bar {
+    display: flex; align-items: center; gap: 6px 16px; flex-wrap: wrap;
+    padding: 10px 16px; border-radius: 0 0 var(--g-radius) var(--g-radius);
+    background: var(--sig-emerald); color: #FFFFFF; font-size: 13px; line-height: 1.4;
+  }
+  .audit-bar.alert { background: var(--sig-vermilion-fill); }
+  .audit-bar .stamp { font-family: var(--font-display); font-weight: 700; font-size: 14px; letter-spacing: 0.04em; white-space: nowrap; }
+  .audit-bar .why { flex: 1 1 200px; min-width: 0; }
+  .audit-bar .log { white-space: nowrap; opacity: 0.92; }
+
+  /* Transport */
+  .transport { display: flex; flex-direction: column; gap: 6px; }
+  .controls-row { display: flex; align-items: center; justify-content: space-between; gap: 10px 16px; flex-wrap: wrap; }
+  .btns { display: flex; gap: 6px; }
+  .btn {
+    display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px;
+    font: inherit; font-size: 13px; color: var(--g-fg); background: transparent;
+    border: 1px solid var(--g-rule); border-radius: var(--g-radius); cursor: pointer;
+    transition: background-color 120ms ease, border-color 120ms ease;
+  }
+  .btn svg { width: 14px; height: 14px; flex: none; }
+  .btn:hover:not(:disabled) { background: color-mix(in srgb, var(--g-fg) 7%, transparent); }
+  .btn:disabled { opacity: 0.4; cursor: default; }
+  .btn.primary { background: var(--sig-optical); border-color: var(--sig-optical); color: var(--ink); min-width: 84px; justify-content: center; }
+  .btn.primary:hover { background: #18489C; }
+  .btn.primary.active { background: var(--well); border-color: var(--well); }
+  .progress { position: relative; width: 100%; height: 28px; cursor: pointer; }
+  .progress .track { position: absolute; left: 0; right: 0; top: 12px; height: 4px; background: color-mix(in srgb, var(--g-fg) 14%, transparent); }
+  .progress-fill { position: absolute; left: 0; top: 12px; height: 4px; width: 0%; background: var(--sig-cobalt); transition: width 200ms var(--ease-out); }
+  .progress .tick { position: absolute; top: 8px; width: 1px; height: 12px; background: color-mix(in srgb, var(--g-fg) 35%, transparent); }
+  .progress .flag { position: absolute; top: 4px; width: 4px; height: 20px; margin-left: -2px; background: var(--sig-vermilion); }
+  .speed { display: inline-flex; border: 1px solid var(--g-rule); border-radius: var(--g-radius); overflow: hidden; }
+  .speed-btn {
+    height: 30px; min-width: 42px; padding: 0 8px; border: 0; background: transparent; cursor: pointer;
+    font-family: var(--font-data); font-variant-numeric: tabular-nums; font-size: 12px; color: var(--g-muted);
+  }
+  .speed-btn + .speed-btn { border-left: 1px solid var(--g-rule); }
+  .speed-btn:hover { color: var(--g-fg); }
+  .speed-btn.active { background: var(--g-fg); color: var(--background, #E8EAE5); }
+
+  /* Step record */
+  .step { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+  .step-title { margin: 0; font-family: var(--font-display); font-weight: 700; font-size: 17px; line-height: 1.3; text-wrap: balance; }
+  .summary { margin: 0; font-size: 14px; line-height: 1.55; max-width: 72ch; }
+  .facts {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(118px, 1fr));
+    margin: 10px 0 0; border-top: 1px solid var(--g-rule);
+  }
+  .facts div { padding: 8px 12px 8px 0; min-width: 0; }
+  .facts dt { font-size: 12px; color: var(--g-muted); margin-bottom: 2px; }
+  .facts dd { margin: 0; font-size: 13px; overflow-wrap: anywhere; display: flex; align-items: center; gap: 6px; }
+  .facts .wide { grid-column: 1 / -1; border-top: 1px solid var(--g-rule); }
+  .callouts { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 8px; }
+  .callouts:empty { display: none; }
+  .callouts li { display: grid; grid-template-columns: 8px 1fr; gap: 0 10px; font-size: 13px; line-height: 1.5; }
+  .callouts .pip { margin-top: 6px; }
+  .callouts b { font-family: var(--font-display); font-weight: 700; }
+  .callouts span { color: var(--g-muted); }
+
+  /* Filmstrip */
+  .thumbs { display: flex; gap: 8px; overflow-x: auto; padding: 4px 2px 8px; scrollbar-width: thin; scrollbar-color: var(--g-rule) transparent; }
+  .thumbs::-webkit-scrollbar { height: 6px; }
+  .thumbs::-webkit-scrollbar-thumb { background: var(--g-rule); border-radius: 3px; }
+  .thumb {
+    position: relative; flex: 0 0 124px; padding: 0; text-align: left; cursor: pointer;
+    font: inherit; color: inherit; background: transparent;
+    border: 1px solid var(--g-rule); border-radius: var(--g-radius); overflow: hidden;
+  }
+  .thumb img { display: block; width: 100%; height: 70px; object-fit: cover; background: var(--well); }
+  .thumb.danger::before { content: ""; position: absolute; left: 0; right: 0; top: 0; height: 3px; background: var(--sig-vermilion); }
+  .thumb.active { border-color: var(--sig-cobalt); box-shadow: 0 0 0 1px var(--sig-cobalt); }
+  .thumb-cap { display: flex; gap: 6px; align-items: baseline; padding: 5px 7px 6px; font-size: 12px; line-height: 1.3; }
+  .thumb-cap .num { color: var(--g-muted); flex: none; }
+  .thumb-cap .t { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .keys { margin: 0; font-size: 12px; color: var(--g-muted); line-height: 1.8; }
+  kbd {
+    font-family: var(--font-data); font-size: 11px; padding: 1px 5px; margin-right: 3px;
+    border: 1px solid var(--g-rule); border-bottom-width: 2px; border-radius: 3px; color: var(--g-fg);
+  }
+  .keys span { margin-right: 14px; white-space: nowrap; }
+
+  :focus { outline: none; }
+  :focus-visible { outline: 2px solid var(--sig-cobalt); outline-offset: 2px; }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  @media (max-width: 520px) {
+    .keys { display: none; }
+    .btn .lbl { display: none; }
+    .btn.primary .lbl { display: inline; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, .vf, .progress-fill { transition: none !important; }
+  }
+</style>
+</head>
+<body>
+<div class="g" id="gallery">
+  <header class="g-head">
+    <div class="g-titles">
+      <h1 class="g-title">__TITLE__</h1>
+      <p class="meta-strip" id="metaStrip"><span class="goal" id="goalText"></span><span class="crumbs" id="breadcrumbsText"></span></p>
+    </div>
+    <p class="audit-sum" id="auditSummary"></p>
+  </header>
+
+  <figure class="viewer" id="viewer">
+    <div class="well">
+      <div class="well-head">
+        <span class="counter num" id="counter" aria-live="polite">00 / 00</span>
+        <span class="num" id="tsPlate"></span>
+      </div>
+      <div class="frame">
+        <img id="mainImg" alt="" />
+        <div class="vf" id="vf" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+      </div>
+    </div>
+    <div class="audit-bar" id="auditBar" role="status">
+      <span class="stamp" id="auditStamp"></span>
+      <span class="why" id="auditWhy"></span>
+      <span class="log" id="auditLog"></span>
+    </div>
+  </figure>
+
+  <div class="transport" id="transport">
+    <div class="progress" id="progressBar" role="slider" tabindex="0" aria-label="Frame position" aria-valuemin="1" aria-valuemax="1" aria-valuenow="1" title="Click to jump to a frame">
+      <div class="track"></div>
+      <div class="progress-fill" id="progressFill"></div>
+      <div id="ticks"></div>
+    </div>
+    <div class="controls-row">
+      <div class="btns">
+        <button class="btn" id="prevBtn" type="button" title="Previous frame (←)" aria-label="Back"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M10 3.5 5.5 8l4.5 4.5"/></svg><span class="lbl">Back</span></button>
+        <button class="btn primary" id="playBtn" type="button" title="Play or pause (Space)"><svg id="playIcon" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M5 3.2v9.6L12.6 8z"/></svg><span class="lbl" id="playLbl">Play</span></button>
+        <button class="btn" id="nextBtn" type="button" title="Next frame (→)" aria-label="Next"><span class="lbl">Next</span><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m6 3.5 4.5 4.5L6 12.5"/></svg></button>
+        <button class="btn" id="latestBtn" type="button" title="Latest frame (End)" aria-label="Latest"><span class="lbl">Latest</span><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m4 3.5 4.5 4.5L4 12.5M12 3v10"/></svg></button>
+      </div>
+      <div class="speed" id="speedToggle" role="group" aria-label="Replay speed">
+        <button class="speed-btn" type="button" data-speed="0.5" aria-pressed="false">0.5x</button>
+        <button class="speed-btn active" type="button" data-speed="1" aria-pressed="true">1x</button>
+        <button class="speed-btn" type="button" data-speed="2" aria-pressed="false">2x</button>
+        <button class="speed-btn" type="button" data-speed="4" aria-pressed="false">4x</button>
+      </div>
+    </div>
+  </div>
+
+  <section class="step" aria-labelledby="stepTitle">
+    <h2 class="step-title" id="stepTitle"></h2>
+    <p class="summary" id="stepSummary"></p>
+    <dl class="facts" id="facts"></dl>
+    <ul class="callouts" id="callouts"></ul>
+  </section>
+
+  <div class="thumbs" id="thumbs" aria-label="All frames"></div>
+
+  <p class="keys"><span><kbd>←</kbd><kbd>→</kbd> step</span> <span><kbd>Space</kbd> play or pause</span> <span><kbd>Home</kbd><kbd>End</kbd> first, latest</span> <span><kbd>1</kbd><kbd>2</kbd><kbd>4</kbd> speed</span></p>
+</div>
+<script>
+const FRAMES = __DATA__;
+let idx = FRAMES.length ? FRAMES.length - 1 : 0;
+let playing = false;
+let speed = 1;
+let playTimer = null;
+const $ = (id) => document.getElementById(id);
+const reduceMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+const PHASE_COLORS = {
+  capturing: '#3B74D4', typing: '#3B74D4', auditing: '#3B74D4', locating: '#1D54B5',
+  redacting: '#15805B', clicking: '#15805B', done: '#15805B', success: '#15805B', verified: '#15805B',
+  waiting: '#C27803', paused: '#C27803', warning: '#C27803', backtracking: '#C27803',
+  error: '#D9411E', failed: '#D9411E', alert: '#D9411E', blocked: '#D9411E', approval: '#D9411E'
+};
+const pad2 = (n) => String(n).padStart(2, '0');
+const cap = (s) => { s = String(s || ''); return s ? s.charAt(0).toUpperCase() + s.slice(1) : s; };
+const ICON_PLAY = '<path d="M5 3.2v9.6L12.6 8z"/>';
+const ICON_PAUSE = '<path d="M4.5 3.5h2.5v9H4.5zM9 3.5h2.5v9H9z"/>';
+
+function stopPlay() {
+  playing = false;
+  if (playTimer) { clearInterval(playTimer); playTimer = null; }
+  $('playIcon').innerHTML = ICON_PLAY;
+  $('playLbl').textContent = 'Play';
+  $('playBtn').classList.remove('active');
+  $('playBtn').setAttribute('aria-pressed', 'false');
+}
+
+function startPlay() {
+  if (FRAMES.length <= 1) return;
+  if (idx >= FRAMES.length - 1) idx = 0;
+  playing = true;
+  if (playTimer) clearInterval(playTimer);
+  $('playIcon').innerHTML = ICON_PAUSE;
+  $('playLbl').textContent = 'Pause';
+  $('playBtn').classList.add('active');
+  $('playBtn').setAttribute('aria-pressed', 'true');
+  render();
+  const intervalMs = Math.max(180, Math.round(1200 / speed));
+  playTimer = setInterval(() => {
+    if (idx < FRAMES.length - 1) { idx++; render(); } else { stopPlay(); }
+  }, intervalMs);
+}
+
+function togglePlay() { if (playing) stopPlay(); else startPlay(); }
+
+function setSpeed(s) {
+  speed = s;
+  document.querySelectorAll('.speed-btn').forEach((b) => {
+    const on = Number(b.dataset.speed) === s;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+  if (playing) startPlay();
+}
+
+function go(i) {
+  if (!FRAMES.length) return;
+  idx = Math.max(0, Math.min(FRAMES.length - 1, i));
+  render();
+}
+
+function fact(dl, label, value, opts) {
+  if (value === '' || value == null) return;
+  const d = document.createElement('div');
+  if (opts && opts.wide) d.className = 'wide';
+  const dt = document.createElement('dt'); dt.textContent = label;
+  const dd = document.createElement('dd');
+  if (opts && opts.pip) { const p = document.createElement('span'); p.className = 'pip'; p.style.background = opts.pip; dd.appendChild(p); }
+  const v = document.createElement('span'); v.textContent = value;
+  if (!opts || opts.data !== false) v.className = 'data';
+  dd.appendChild(v);
+  d.appendChild(dt); d.appendChild(dd); dl.appendChild(d);
+}
+
+function hunt() {
+  if (reduceMotion) return;
+  const vf = $('vf');
+  vf.classList.add('hunt');
+  void vf.offsetWidth;
+  vf.classList.remove('hunt');
+}
+
+function renderSummary() {
+  const flagged = FRAMES.filter((f) => f.flagged).length;
+  const el = $('auditSummary');
+  el.innerHTML = '';
+  const pip = document.createElement('span');
+  pip.className = 'pip' + (flagged ? ' alert' : '');
+  const t = document.createElement('span');
+  const n = FRAMES.length;
+  t.innerHTML = '<span class="num">' + n + '</span> ' + (n === 1 ? 'frame' : 'frames') + ', ' +
+    (flagged ? '<span class="num">' + flagged + '</span> credential ' + (flagged === 1 ? 'alert' : 'alerts') : 'no credential alerts');
+  el.appendChild(pip); el.appendChild(t);
+}
+
+function renderTicks() {
+  const wrap = $('ticks');
+  wrap.innerHTML = '';
+  const n = FRAMES.length;
+  for (let i = 1; i < n; i++) {
+    const t = document.createElement('span'); t.className = 'tick'; t.style.left = (i / n * 100) + '%'; wrap.appendChild(t);
+  }
+  FRAMES.forEach((f, i) => {
+    if (!f.flagged) return;
+    const m = document.createElement('span'); m.className = 'flag'; m.title = 'Credential alert on frame ' + (i + 1);
+    m.style.left = ((i + 0.5) / n * 100) + '%'; wrap.appendChild(m);
+  });
+}
+
+function render() {
+  const n = FRAMES.length;
+  if (!n) {
+    $('counter').textContent = '00 / 00';
+    $('mainImg').remove();
+    const e = document.createElement('p'); e.className = 'empty';
+    e.textContent = 'No frames recorded yet. Frames appear here after the next audited action.';
+    document.querySelector('.frame').appendChild(e);
+    $('auditBar').hidden = true; $('transport').hidden = true; $('thumbs').hidden = true;
+    $('stepTitle').textContent = 'Nothing to replay';
+    return;
+  }
+  const f = FRAMES[idx];
+  $('counter').textContent = pad2(idx + 1) + ' / ' + pad2(n);
+  $('counter').setAttribute('aria-label', 'Frame ' + (idx + 1) + ' of ' + n);
+  $('tsPlate').textContent = f.ts || '';
+  const img = $('mainImg');
+  img.src = f.src;
+  img.alt = 'Frame ' + (idx + 1) + ': ' + (f.title || 'annotated screenshot');
+  $('stepTitle').textContent = f.title || ('Frame ' + (idx + 1));
+  $('stepSummary').textContent = f.summary || '';
+
+  const pct = Math.round(((idx + 1) / n) * 100);
+  $('progressFill').style.width = pct + '%';
+  const pb = $('progressBar');
+  pb.setAttribute('aria-valuemax', String(n));
+  pb.setAttribute('aria-valuenow', String(idx + 1));
+  pb.setAttribute('aria-valuetext', 'Frame ' + (idx + 1) + ' of ' + n);
+
+  const crumbs = Array.isArray(f.breadcrumbs) ? f.breadcrumbs.filter(Boolean) : [];
+  $('metaStrip').classList.toggle('visible', Boolean(f.goal) || crumbs.length > 0);
+  $('goalText').textContent = f.goal ? 'Goal: ' + f.goal : '';
+  $('breadcrumbsText').textContent = crumbs.join(' › ');
+
+  const viewer = $('viewer');
+  viewer.classList.toggle('flagged', !!f.flagged);
+  const bar = $('auditBar');
+  bar.classList.toggle('alert', !!f.flagged);
+  if (f.flagged) {
+    $('auditStamp').textContent = 'REDACTED · ROTATE';
+    $('auditWhy').textContent = (f.reason && f.reason !== 'clean' ? cap(f.reason) + '. ' : 'A credential was visible and has been masked. ') +
+      (f.rotate ? 'Rotate it before sharing this replay.' : 'Masked before upload.');
+  } else {
+    $('auditStamp').textContent = 'AUDIT SAFE';
+    $('auditWhy').textContent = 'No credentials visible (p ' + Number(f.p_yes || 0).toFixed(2) + ')';
+  }
+  $('auditLog').textContent = f.vlog_ok ? 'Logged to VictoriaLogs' : 'Not logged';
+
+  const dl = $('facts');
+  dl.innerHTML = '';
+  const ph = String(f.phase || '').toLowerCase();
+  fact(dl, 'Phase', cap(f.phase), { pip: PHASE_COLORS[ph] || (ph ? '#3B74D4' : null), data: false });
+  fact(dl, 'Action', f.action);
+  if (typeof f.confidence === 'number') fact(dl, 'Confidence', Math.round(f.confidence * (f.confidence <= 1 ? 100 : 1)) + '%');
+  if (Number(f.latency_ms || 0) > 0) fact(dl, 'Latency', Math.round(Number(f.latency_ms)) + ' ms');
+  fact(dl, 'Models', f.models, { wide: true });
+
+  const cWrap = $('callouts');
+  cWrap.innerHTML = '';
+  for (const c of f.callouts || []) {
+    const li = document.createElement('li');
+    const p = document.createElement('span'); p.className = 'pip';
+    p.style.background = /^#[0-9a-fA-F]{3,8}$/.test(String(c.color || '')) ? c.color : '#3B74D4';
+    const body = document.createElement('div');
+    const b = document.createElement('b'); b.textContent = c.title || '';
+    const s = document.createElement('span'); s.textContent = c.explanation ? ' ' + c.explanation : '';
+    body.appendChild(b); body.appendChild(s);
+    li.appendChild(p); li.appendChild(body); cWrap.appendChild(li);
+  }
+
+  $('prevBtn').disabled = idx === 0;
+  $('nextBtn').disabled = idx === n - 1;
+  $('latestBtn').disabled = idx === n - 1;
+  const strip = $('thumbs');
+  document.querySelectorAll('.thumb').forEach((el, i) => {
+    el.classList.toggle('active', i === idx);
+    el.setAttribute('aria-current', i === idx ? 'true' : 'false');
+    if (i === idx) {
+      // Scroll the filmstrip only; never move the page under the reader.
+      const l = el.offsetLeft - strip.offsetLeft, r = l + el.offsetWidth;
+      if (l < strip.scrollLeft || r > strip.scrollLeft + strip.clientWidth) {
+        strip.scrollTo({ left: Math.max(0, l - 8), behavior: reduceMotion ? 'auto' : 'smooth' });
+      }
+    }
+  });
+  hunt();
+}
+
+function buildThumbs() {
+  const container = $('thumbs');
+  container.innerHTML = '';
+  FRAMES.forEach((f, i) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'thumb' + (f.flagged ? ' danger' : '');
+    btn.title = (f.flagged ? 'Credential alert. ' : '') + (f.title || '');
+    const im = document.createElement('img'); im.src = f.src; im.alt = ''; im.loading = 'lazy';
+    const capEl = document.createElement('span'); capEl.className = 'thumb-cap';
+    const num = document.createElement('span'); num.className = 'num'; num.textContent = pad2(i + 1);
+    const t = document.createElement('span'); t.className = 't'; t.textContent = f.title || '';
+    capEl.appendChild(num); capEl.appendChild(t);
+    btn.appendChild(im); btn.appendChild(capEl);
+    btn.onclick = () => { stopPlay(); go(i); };
+    container.appendChild(btn);
+  });
+}
+
+$('prevBtn').onclick = () => { stopPlay(); go(idx - 1); };
+$('nextBtn').onclick = () => { stopPlay(); go(idx + 1); };
+$('latestBtn').onclick = () => { stopPlay(); go(FRAMES.length - 1); };
+$('playBtn').onclick = togglePlay;
+document.querySelectorAll('.speed-btn').forEach((btn) => { btn.onclick = () => setSpeed(Number(btn.dataset.speed || 1)); });
+
+$('progressBar').onclick = (e) => {
+  if (!FRAMES.length) return;
+  const rect = e.currentTarget.getBoundingClientRect();
+  const ratio = Math.max(0, Math.min(0.9999, (e.clientX - rect.left) / Math.max(1, rect.width)));
+  stopPlay();
+  go(Math.floor(ratio * FRAMES.length));
+};
+
+window.addEventListener('keydown', (e) => {
+  const tag = e.target && e.target.tagName;
+  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) return;
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.code === 'Space' || e.key === ' ') {
+    if (tag === 'BUTTON') return;  // let the focused button activate itself
+    e.preventDefault(); togglePlay();
+  }
+  else if (e.key === 'ArrowLeft') { e.preventDefault(); stopPlay(); go(idx - 1); }
+  else if (e.key === 'ArrowRight') { e.preventDefault(); stopPlay(); go(idx + 1); }
+  else if (e.key === 'Home') { e.preventDefault(); stopPlay(); go(0); }
+  else if (e.key === 'End') { e.preventDefault(); stopPlay(); go(FRAMES.length - 1); }
+  else if (e.key === '1' || e.key === '2' || e.key === '4') setSpeed(Number(e.key));
+  else if (e.key === '0') setSpeed(0.5);
+});
+
+renderSummary();
+renderTicks();
+buildThumbs();
+render();
+</script>
+</body>
+</html>
+"""
+
+
 def build_t3_gallery_html(frames: list[dict[str, Any]], title: str = "Omarchy Pilot — Audited Action Gallery") -> str:
     """
     Generate a self-contained interactive HTML gallery compliant with T3 Code's `html_render` rules:
-    - Uses :root theme CSS variables
-    - No outer page background/border/banner/vh units
-    - Interactive Auto-Play/Pause, speed toggle (0.5x / 1x / 2x / 4x), clickable progress bar,
-      keyboard shortcuts (Space, Left/Right, Home/End), live phase/confidence/latency/breadcrumb metadata,
-      and Credential/VictoriaLogs badges
+    - Host theme tokens (:root --foreground/--border/--radius/...) win; Ulm instrument defaults otherwise
+    - No outer page background/border/banner/vh units; offline (bundled OFL fonts inlined as data: URIs)
+    - Optical viewfinder well with frame counter, Signal Vermilion REDACTED · ROTATE vs Anodized Emerald
+      AUDIT SAFE strip, graduated timeline with credential-alert marks, Play/Pause, speed toggle
+      (0.5x / 1x / 2x / 4x), keyboard (Space, Left/Right, Home/End, 1/2/4/0), live phase/confidence/latency,
+      goal/breadcrumbs, callouts, filmstrip
     - References absolute paths to the ALREADY-REDACTED local PNGs (inlined automatically by html_preview/html_render)
     """
     js_frames = []
@@ -2526,345 +3059,11 @@ def build_t3_gallery_html(frames: list[dict[str, Any]], title: str = "Omarchy Pi
             "breadcrumbs": list(f.get("breadcrumbs") or extra.get("breadcrumbs") or []),
         })
 
-    data_json = json.dumps(js_frames)
-    safe_title = html.escape(title)
-
-    return f"""<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<style>
-  :root {{
-    --gallery-card: var(--card, #191d28);
-    --gallery-stage: var(--card, #141822);
-    --gallery-secondary: var(--secondary, #252c3d);
-    --gallery-border: var(--border, #2e364a);
-    --gallery-fg: var(--foreground, #eef1f8);
-    --gallery-muted: var(--muted-foreground, #9aa5c2);
-    --gallery-primary: var(--primary, #58a6ff);
-    --gallery-accent: var(--accent, #2e3b55);
-    --gallery-radius: var(--radius, 10px);
-  }}
-  * {{ box-sizing: border-box; }}
-  body {{
-    margin: 0; padding: 0;
-    font-family: var(--font-sans, system-ui, sans-serif);
-    color: var(--gallery-fg);
-  }}
-  .wrap {{ display: flex; flex-direction: column; gap: 10px; width: 100%; }}
-  .topbar {{
-    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
-    background: var(--gallery-card); border: 1px solid var(--gallery-border);
-    border-radius: var(--gallery-radius); padding: 12px 16px;
-  }}
-  .title-block {{ display: flex; flex-direction: column; gap: 2px; min-width: 0; }}
-  .title {{ font-size: 14px; font-weight: 700; }}
-  .sub {{ font-size: 12px; color: var(--gallery-muted); }}
-  .controls {{ display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }}
-  .btn {{
-    background: var(--gallery-secondary); color: var(--gallery-fg);
-    border: 1px solid var(--gallery-border); border-radius: 8px;
-    padding: 6px 11px; font-size: 12px; font-weight: 600; cursor: pointer;
-  }}
-  .btn:hover {{ background: var(--gallery-accent); }}
-  .btn:disabled {{ opacity: 0.4; cursor: default; }}
-  .btn.active {{ border-color: var(--gallery-primary); color: #79c0ff; }}
-  .speed-group {{
-    display: inline-flex; align-items: center; border: 1px solid var(--gallery-border);
-    border-radius: 8px; overflow: hidden; background: var(--gallery-secondary);
-  }}
-  .speed-btn {{
-    background: transparent; color: var(--gallery-muted); border: 0;
-    padding: 6px 8px; font-size: 11px; font-weight: 700; cursor: pointer;
-    font-family: var(--font-mono, monospace);
-  }}
-  .speed-btn:hover {{ color: var(--gallery-fg); background: var(--gallery-accent); }}
-  .speed-btn.active {{ background: rgba(88,166,255,0.2); color: #79c0ff; }}
-  .progress-wrap {{
-    width: 100%; height: 8px; background: var(--gallery-secondary);
-    border: 1px solid var(--gallery-border); border-radius: 999px;
-    overflow: hidden; cursor: pointer; position: relative;
-  }}
-  .progress-fill {{
-    height: 100%; width: 0%; background: var(--gallery-primary);
-    transition: width 140ms ease;
-  }}
-  .meta-strip {{
-    display: none; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
-    background: var(--gallery-card); border: 1px solid var(--gallery-border);
-    border-radius: var(--gallery-radius); padding: 8px 14px; font-size: 12px;
-  }}
-  .meta-strip.visible {{ display: flex; }}
-  .goal-text {{ font-weight: 600; color: var(--gallery-fg); }}
-  .crumbs {{
-    font-family: var(--font-mono, monospace); font-size: 11px; color: var(--gallery-muted);
-    display: flex; align-items: center; gap: 4px; flex-wrap: wrap;
-  }}
-  .pill {{
-    font-family: var(--font-mono, monospace); font-size: 11px; font-weight: 700;
-    padding: 4px 9px; border-radius: 999px; border: 1px solid transparent;
-  }}
-  .pill-safe {{ background: rgba(63,185,80,0.16); color: #56d364; border-color: rgba(63,185,80,0.4); }}
-  .pill-danger {{ background: rgba(248,81,73,0.18); color: #ff7b72; border-color: rgba(248,81,73,0.5); }}
-  .pill-info {{ background: rgba(88,166,255,0.15); color: #79c0ff; border-color: rgba(88,166,255,0.35); }}
-  .pill-phase {{ background: rgba(139,92,246,0.18); color: #c4b5fd; border-color: rgba(139,92,246,0.4); }}
-  .pill-metric {{ background: rgba(245,158,11,0.14); color: #fcd34d; border-color: rgba(245,158,11,0.35); }}
-  .stage {{
-    background: var(--gallery-stage); border: 1px solid var(--gallery-border);
-    border-radius: var(--gallery-radius); overflow: hidden;
-  }}
-  .stage img {{
-    display: block; width: 100%; height: auto; background: #0c0f16;
-  }}
-  .meta {{
-    padding: 14px 16px; display: flex; flex-direction: column; gap: 8px;
-    border-top: 1px solid var(--gallery-border);
-  }}
-  .meta-head {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }}
-  .step-title {{ font-size: 14px; font-weight: 700; }}
-  .badges {{ display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }}
-  .summary {{ font-size: 13px; line-height: 1.45; color: var(--gallery-fg); }}
-  .tech {{ font-family: var(--font-mono, monospace); font-size: 11px; color: var(--gallery-muted); }}
-  .callouts {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px; margin-top: 4px; }}
-  .callout-card {{
-    padding: 8px 10px; border-radius: 8px; background: var(--gallery-secondary);
-    border-left: 3px solid var(--gallery-primary); font-size: 12px;
-  }}
-  .callout-card b {{ display: block; margin-bottom: 2px; }}
-  .thumbs {{
-    display: flex; gap: 8px; overflow-x: auto; padding: 4px 2px;
-  }}
-  .thumb {{
-    flex: 0 0 118px; border-radius: 8px; overflow: hidden; cursor: pointer;
-    border: 2px solid var(--gallery-border); background: var(--gallery-card);
-    padding: 0; text-align: left; color: inherit;
-  }}
-  .thumb.active {{ border-color: var(--gallery-primary); }}
-  .thumb.danger {{ border-color: #f85149; }}
-  .thumb img {{ display: block; width: 100%; height: 66px; object-fit: cover; }}
-  .thumb-cap {{
-    padding: 4px 6px; font-size: 10px; font-weight: 600; white-space: nowrap;
-    overflow: hidden; text-overflow: ellipsis;
-  }}
-</style>
-</head>
-<body>
-<div class="wrap">
-  <div class="topbar">
-    <div class="title-block">
-      <div class="title">{safe_title}</div>
-      <div class="sub" id="counter">Step 1 / 1</div>
-    </div>
-    <div class="controls">
-      <button class="btn" id="prevBtn">&#9664; Back</button>
-      <button class="btn" id="playBtn">&#9654; Play</button>
-      <button class="btn" id="nextBtn">Next &#9654;</button>
-      <button class="btn" id="latestBtn">Latest</button>
-      <div class="speed-group" id="speedToggle" role="group" aria-label="Replay speed">
-        <button class="speed-btn" data-speed="0.5">0.5x</button>
-        <button class="speed-btn active" data-speed="1">1x</button>
-        <button class="speed-btn" data-speed="2">2x</button>
-        <button class="speed-btn" data-speed="4">4x</button>
-      </div>
-    </div>
-  </div>
-
-  <div class="progress-wrap" id="progressBar" title="Click to jump to step">
-    <div class="progress-fill" id="progressFill"></div>
-  </div>
-
-  <div class="meta-strip" id="metaStrip">
-    <div class="goal-text" id="goalText"></div>
-    <div class="crumbs" id="breadcrumbsText"></div>
-  </div>
-
-  <div class="stage">
-    <img id="mainImg" alt="Annotated step screenshot" />
-    <div class="meta">
-      <div class="meta-head">
-        <div class="step-title" id="stepTitle"></div>
-        <div class="badges" id="badges"></div>
-      </div>
-      <div class="summary" id="stepSummary"></div>
-      <div class="callouts" id="callouts"></div>
-      <div class="tech" id="stepTech"></div>
-    </div>
-  </div>
-
-  <div class="thumbs" id="thumbs"></div>
-</div>
-<script>
-const FRAMES = {data_json};
-let idx = 0;
-let playing = false;
-let speed = 1;
-let playTimer = null;
-
-function esc(s) {{
-  return String(s == null ? '' : s)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}}
-
-function addPill(container, cls, text) {{
-  const el = document.createElement('span');
-  el.className = 'pill ' + cls;
-  el.textContent = text;
-  container.appendChild(el);
-}}
-
-function stopPlay() {{
-  playing = false;
-  if (playTimer) {{
-    clearInterval(playTimer);
-    playTimer = null;
-  }}
-  const pb = document.getElementById('playBtn');
-  pb.textContent = '▶ Play';
-  pb.classList.remove('active');
-}}
-
-function startPlay() {{
-  if (FRAMES.length <= 1) return;
-  if (idx >= FRAMES.length - 1) idx = 0;
-  playing = true;
-  if (playTimer) clearInterval(playTimer);
-  const pb = document.getElementById('playBtn');
-  pb.textContent = '⏸ Pause';
-  pb.classList.add('active');
-  render();
-  const intervalMs = Math.max(180, Math.round(1200 / speed));
-  playTimer = setInterval(() => {{
-    if (idx < FRAMES.length - 1) {{
-      idx++;
-      render();
-    }} else {{
-      stopPlay();
-    }}
-  }}, intervalMs);
-}}
-
-function togglePlay() {{
-  if (playing) stopPlay();
-  else startPlay();
-}}
-
-function render() {{
-  if (!FRAMES.length) {{
-    document.getElementById('counter').textContent = 'No frames recorded';
-    return;
-  }}
-  const f = FRAMES[idx];
-  document.getElementById('counter').textContent = `Step ${{idx + 1}} of ${{FRAMES.length}} · ${{f.ts}}`;
-  document.getElementById('mainImg').src = f.src;
-  document.getElementById('stepTitle').textContent = `#${{f.step}} — ${{f.title}}`;
-  document.getElementById('stepSummary').textContent = f.summary;
-
-  const pct = FRAMES.length > 0 ? Math.round(((idx + 1) / FRAMES.length) * 100) : 0;
-  document.getElementById('progressFill').style.width = `${{pct}}%`;
-
-  const strip = document.getElementById('metaStrip');
-  const goalEl = document.getElementById('goalText');
-  const crumbsEl = document.getElementById('breadcrumbsText');
-  const hasGoal = Boolean(f.goal);
-  const crumbs = Array.isArray(f.breadcrumbs) ? f.breadcrumbs : [];
-  if (hasGoal || crumbs.length) {{
-    strip.classList.add('visible');
-    goalEl.textContent = hasGoal ? `Goal: ${{f.goal}}` : '';
-    crumbsEl.textContent = crumbs.length ? crumbs.join(' › ') : '';
-  }} else {{
-    strip.classList.remove('visible');
-    goalEl.textContent = '';
-    crumbsEl.textContent = '';
-  }}
-
-  const badges = document.getElementById('badges');
-  badges.innerHTML = '';
-  if (f.phase) addPill(badges, 'pill-phase', f.phase);
-  if (f.action) addPill(badges, 'pill-info', f.action);
-  if (typeof f.confidence === 'number') addPill(badges, 'pill-metric', `conf=${{f.confidence.toFixed(2)}}`);
-  if (Number(f.latency_ms || 0) > 0) addPill(badges, 'pill-metric', `${{Math.round(Number(f.latency_ms))}} ms`);
-
-  if (f.flagged) {{
-    addPill(badges, 'pill-danger', 'REDACTED · ROTATE CREDENTIAL');
-  }} else {{
-    addPill(badges, 'pill-safe', `SAFE (p=${{Number(f.p_yes || 0).toFixed(2)}})`);
-  }}
-  addPill(badges, 'pill-info', f.vlog_ok ? 'VictoriaLogs ✓' : 'VictoriaLogs');
-
-  const cWrap = document.getElementById('callouts');
-  cWrap.innerHTML = '';
-  for (const c of f.callouts || []) {{
-    const div = document.createElement('div');
-    div.className = 'callout-card';
-    div.style.borderLeftColor = c.color || '#58a6ff';
-    const b = document.createElement('b');
-    b.textContent = c.title || '';
-    const sp = document.createElement('span');
-    sp.textContent = c.explanation || '';
-    div.appendChild(b);
-    div.appendChild(sp);
-    cWrap.appendChild(div);
-  }}
-
-  document.getElementById('stepTech').textContent =
-    `Models: ${{f.models || 'n/a'}} | Latency: ${{f.latency_ms}} ms | Audit: ${{f.reason}}`;
-
-  document.getElementById('prevBtn').disabled = idx === 0;
-  document.getElementById('nextBtn').disabled = idx === FRAMES.length - 1;
-
-  const thumbEls = document.querySelectorAll('.thumb');
-  thumbEls.forEach((el, i) => el.classList.toggle('active', i === idx));
-}}
-
-function buildThumbs() {{
-  const container = document.getElementById('thumbs');
-  container.innerHTML = '';
-  FRAMES.forEach((f, i) => {{
-    const btn = document.createElement('button');
-    btn.className = 'thumb' + (f.flagged ? ' danger' : '');
-    btn.innerHTML = `<img src="${{esc(f.src)}}" /><div class="thumb-cap">${{i + 1}}. ${{esc(f.title)}}</div>`;
-    btn.onclick = () => {{ stopPlay(); idx = i; render(); }};
-    container.appendChild(btn);
-  }});
-}}
-
-document.getElementById('prevBtn').onclick = () => {{ stopPlay(); if (idx > 0) {{ idx--; render(); }} }};
-document.getElementById('nextBtn').onclick = () => {{ stopPlay(); if (idx < FRAMES.length - 1) {{ idx++; render(); }} }};
-document.getElementById('latestBtn').onclick = () => {{ stopPlay(); if (FRAMES.length) {{ idx = FRAMES.length - 1; render(); }} }};
-document.getElementById('playBtn').onclick = togglePlay;
-
-document.querySelectorAll('.speed-btn').forEach((btn) => {{
-  btn.onclick = () => {{
-    speed = Number(btn.dataset.speed || 1);
-    document.querySelectorAll('.speed-btn').forEach((b) => b.classList.toggle('active', b === btn));
-    if (playing) startPlay();
-  }};
-}});
-
-document.getElementById('progressBar').onclick = (e) => {{
-  if (!FRAMES.length) return;
-  const rect = e.currentTarget.getBoundingClientRect();
-  const ratio = Math.max(0, Math.min(0.9999, (e.clientX - rect.left) / Math.max(1, rect.width)));
-  stopPlay();
-  idx = Math.floor(ratio * FRAMES.length);
-  render();
-}};
-
-window.addEventListener('keydown', (e) => {{
-  if (e.target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
-  if (e.code === 'Space' || e.key === ' ') {{ e.preventDefault(); togglePlay(); }}
-  else if (e.key === 'ArrowLeft' && idx > 0) {{ stopPlay(); idx--; render(); }}
-  else if (e.key === 'ArrowRight' && idx < FRAMES.length - 1) {{ stopPlay(); idx++; render(); }}
-  else if (e.key === 'Home' && FRAMES.length) {{ stopPlay(); idx = 0; render(); }}
-  else if (e.key === 'End' && FRAMES.length) {{ stopPlay(); idx = FRAMES.length - 1; render(); }}
-}});
-
-buildThumbs();
-render();
-</script>
-</body>
-</html>
-"""
+    # `</` would let a frame title close the <script> element; JSON keeps it valid as `<\/`.
+    data_json = json.dumps(js_frames).replace("</", "<\\/")
+    return (
+        _GALLERY_TEMPLATE
+        .replace("__FONTS__", _gallery_font_faces())
+        .replace("__TITLE__", html.escape(title))
+        .replace("__DATA__", data_json)
+    )

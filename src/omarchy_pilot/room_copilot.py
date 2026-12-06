@@ -18,13 +18,16 @@ Design note:
 """
 from __future__ import annotations
 
+import base64
 import copy
+import functools
 import html
 import importlib
 import re
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
 # ---------------------------------------------------------------------------
@@ -188,149 +191,398 @@ class ConceptSlide:
         }
 
     def to_svg(self, width: int = 920, height: int = 330) -> str:
-        """Render a clean, zero-overlap, zero-crossing SVG concept diagram."""
-        nodes = self.nodes[:6]
-        if not nodes:
-            return (
-                f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" '
-                f'width="100%" height="{height}" role="img" aria-label="Empty concept slide">'
-                f'<rect x="0" y="0" width="{width}" height="{height}" rx="12" fill="#0f172a"/>'
-                f'<text x="{width // 2}" y="{height // 2}" text-anchor="middle" '
-                f'fill="#94a3b8" font-family="Inter, system-ui, sans-serif" font-size="16">'
-                f"Listening for key concepts &amp; decisions...</text></svg>"
-            )
+        """Render the slide as an architectural concept diagram on the alabaster stage.
 
-        # Deterministic non-overlapping grid layout (max 3 columns x 2 rows)
-        box_w = 250
-        box_h = 84
-        cols = min(3, len(nodes))
-        rows = 1 if len(nodes) <= 3 else 2
-        h_gap = (width - cols * box_w) // (cols + 1)
-        v_gap = (height - rows * box_h) // (rows + 1)
+        Composes 0-6 nodes with sharp-cornered blocks (4px top datum bar coloured by
+        node kind), speaker attribution above each claim, orthogonal elbow connectors
+        (dashed vermilion when a connector leads into a risk), and a full-width anchor
+        band for the room's decision. Text wraps to fit; nothing is clipped mid-word.
+        """
+        return _compose_slide_svg(self, width, height)
 
-        positions: dict[str, tuple[int, int]] = {}
-        for idx, node in enumerate(nodes):
-            row = idx // 3
-            col = idx % 3
-            row_count = min(3, len(nodes) - row * 3)
-            row_h_gap = (width - row_count * box_w) // (row_count + 1)
-            x = row_h_gap + col * (box_w + row_h_gap)
-            y = v_gap + row * (box_h + v_gap)
-            positions[node.id] = (x, y)
 
-        kind_colors = {
-            "topic": ("#1e3a8a", "#60a5fa"),
-            "decision": ("#064e3b", "#34d399"),
-            "risk": ("#7f1d1d", "#f87171"),
-            "metric": ("#4c1d95", "#a78bfa"),
-            "action": ("#78350f", "#fbbf24"),
-            "claim": ("#1e293b", "#38bdf8"),
-        }
+# ---------------------------------------------------------------------------
+# Projector design tokens (Ulm split-field world) + self-hosted OFL fonts
+# ---------------------------------------------------------------------------
 
-        parts: list[str] = [
-            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" '
-            f'width="100%" height="{height}" role="img" '
-            f'aria-label="{html.escape(self.title, quote=True)}">',
-            "<defs>"
-            '<marker id="rc-arrow" viewBox="0 0 10 10" refX="8" refY="5" '
-            'markerWidth="7" markerHeight="7" orient="auto-start-reverse">'
-            '<path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b"/>'
-            "</marker>"
-            "</defs>",
-            f'<rect x="0" y="0" width="{width}" height="{height}" rx="12" fill="#0b1220"/>',
-        ]
+_FONT_DIR = Path(__file__).resolve().parent / "assets" / "fonts"
+_FONT_FAMILIES: tuple[tuple[str, str], ...] = (
+    ("Bricolage Grotesque", "BricolageGrotesque"),
+    ("Work Sans", "WorkSans"),
+    ("Red Hat Mono", "RedHatMono"),
+)
 
-        # Draw edges first so nodes render cleanly on top
-        for edge in self.edges:
-            if edge.src not in positions or edge.dst not in positions:
+FONT_DISPLAY = "'Bricolage Grotesque', 'Work Sans', sans-serif"
+FONT_BODY = "'Work Sans', sans-serif"
+FONT_MONO = "'Red Hat Mono', monospace"
+
+# Stage (left field)
+_ALABASTER = "#E8EAE5"
+_HAIRLINE = "#C5CBC2"
+_OBSIDIAN = "#13171D"
+_SLATE = "#4A535E"
+_PAPER = "#F2F4F0"
+# Dispatch (right field)
+_ULM_SLATE = "#132238"
+_ICE = "#94A3B8"
+# Functional accents only
+_COBALT = "#1D54B5"
+_COBALT_TINT = "#DCE4F2"
+_VERMILION = "#D9411E"
+_VERMILION_INK = "#A8330F"
+_VERMILION_TINT = "#F6DFD8"
+_EMERALD = "#15805B"
+_BRASS = "#9A630A"
+_BRASS_INK = "#7A4C05"
+_BRASS_TINT = "#F1E7D3"
+_ACTION_TINT = "#DDE1DC"
+
+# kind -> (datum bar, surface fill, label ink, spoken kind name)
+_SLIDE_KIND_STYLE: dict[str, tuple[str, str, str, str]] = {
+    "topic": (_COBALT, _COBALT_TINT, _COBALT, "Topic"),
+    "claim": (_COBALT, _COBALT_TINT, _COBALT, "Claim"),
+    "risk": (_VERMILION, _VERMILION_TINT, _VERMILION_INK, "Risk"),
+    "decision": (_ULM_SLATE, _PAPER, _ULM_SLATE, "Decision"),
+    "metric": (_BRASS, _BRASS_TINT, _BRASS_INK, "Metric"),
+    "action": (_SLATE, _ACTION_TINT, _SLATE, "Action"),
+}
+
+
+@functools.lru_cache(maxsize=1)
+def projector_font_face_css() -> str:
+    """Return `@font-face` rules embedding the vendored OFL fonts as base64 data URIs.
+
+    Cached in module memory so every projector render stays a single, offline,
+    self-contained HTML file without re-reading ~700 KB of font files per frame.
+    Missing font files are skipped (the stacks fall back cleanly) rather than raising.
+    """
+    rules: list[str] = []
+    for family, stem in _FONT_FAMILIES:
+        for weight, style in ((400, "Regular"), (700, "Bold")):
+            try:
+                data = (_FONT_DIR / f"{stem}-{style}.ttf").read_bytes()
+            except OSError:
                 continue
-            sx, sy = positions[edge.src]
-            dx, dy = positions[edge.dst]
-            scx, scy = sx + box_w // 2, sy + box_h // 2
-            dcx, dcy = dx + box_w // 2, dy + box_h // 2
-
-            if sy == dy:
-                # Same row: connect side edges
-                if sx < dx:
-                    x1, y1 = sx + box_w, scy
-                    x2, y2 = dx - 4, dcy
-                else:
-                    x1, y1 = sx, scy
-                    x2, y2 = dx + box_w + 4, dcy
-            else:
-                # Different rows: connect bottom to top
-                if sy < dy:
-                    x1, y1 = scx, sy + box_h
-                    x2, y2 = dcx, dy - 4
-                else:
-                    x1, y1 = scx, sy
-                    x2, y2 = dcx, dy + box_h + 4
-
-            mx, my = (x1 + x2) // 2, (y1 + y2) // 2
-            parts.append(
-                f'<line x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}" '
-                f'stroke="#64748b" stroke-width="2" marker-end="url(#rc-arrow)"/>'
+            b64 = base64.b64encode(data).decode("ascii")
+            rules.append(
+                f"@font-face {{ font-family: '{family}'; font-style: normal; "
+                f"font-weight: {weight}; font-display: block; "
+                f"src: url(data:font/ttf;base64,{b64}) format('truetype'); }}"
             )
-            if edge.label:
-                lbl = html.escape(edge.label[:18])
-                lw = max(44, len(lbl) * 7 + 12)
-                parts.append(
-                    f'<rect x="{mx - lw // 2}" y="{my - 10}" width="{lw}" height="20" '
-                    f'rx="6" fill="#1e293b" stroke="#334155" stroke-width="1"/>'
-                )
-                parts.append(
-                    f'<text x="{mx}" y="{my + 4}" text-anchor="middle" fill="#cbd5e1" '
-                    f'font-family="Inter, system-ui, sans-serif" font-size="11">{lbl}</text>'
-                )
-
-        # Draw nodes
-        for node in nodes:
-            x, y = positions[node.id]
-            fill, stroke = kind_colors.get(node.kind, ("#1e293b", "#38bdf8"))
-            lines = _wrap_svg_text(node.label, max_chars=26, max_lines=2)
-            parts.append(
-                f'<rect x="{x}" y="{y}" width="{box_w}" height="{box_h}" rx="10" '
-                f'fill="{fill}" stroke="{stroke}" stroke-width="2"/>'
-            )
-            # Kind + speaker badge
-            badge = html.escape(f"{node.kind.upper()} · {node.speaker}"[:30])
-            parts.append(
-                f'<text x="{x + 12}" y="{y + 20}" fill="{stroke}" '
-                f'font-family="Inter, system-ui, sans-serif" font-size="10" font-weight="700">'
-                f"{badge}</text>"
-            )
-            for li, line in enumerate(lines):
-                parts.append(
-                    f'<text x="{x + 12}" y="{y + 44 + li * 19}" fill="#f8fafc" '
-                    f'font-family="Inter, system-ui, sans-serif" font-size="13" font-weight="600">'
-                    f"{html.escape(line)}</text>"
-                )
-
-        parts.append("</svg>")
-        return "".join(parts)
+    return "\n".join(rules)
 
 
 def _wrap_svg_text(text: str, max_chars: int = 26, max_lines: int = 2) -> list[str]:
+    """Greedy word wrap. Only the final line is ellipsised, and only when text overflows."""
     words = text.split()
+    if not words:
+        return [""]
+    max_chars = max(4, max_chars)
     lines: list[str] = []
     cur = ""
+    consumed = 0
     for word in words:
         candidate = f"{cur} {word}".strip()
         if len(candidate) <= max_chars:
             cur = candidate
-        else:
-            if cur:
-                lines.append(cur)
-            cur = word[:max_chars]
-            if len(lines) >= max_lines - 1:
-                break
+            consumed += 1
+            continue
+        if cur:
+            lines.append(cur)
+        if len(lines) >= max_lines:
+            cur = ""
+            break
+        cur = word if len(word) <= max_chars else word[: max_chars - 1] + "…"
+        consumed += 1
     if cur and len(lines) < max_lines:
         lines.append(cur)
-    if not lines:
-        return [text[:max_chars]]
-    if len(words) > sum(len(l.split()) for l in lines):
-        lines[-1] = lines[-1][: max(1, max_chars - 1)].rstrip() + "…"
+    if consumed < len(words) and lines:
+        last = lines[-1].rstrip("…").rstrip(" ,;:")
+        if len(last) >= max_chars:
+            last = last[: max_chars - 1].rstrip()
+        lines[-1] = last + "…"
     return lines
+
+
+def _wrap_words(text: str, max_chars: int) -> list[str]:
+    """Wrap without a line limit (long single tokens are hard-split, never dropped)."""
+    max_chars = max(4, max_chars)
+    lines: list[str] = []
+    cur = ""
+    for word in text.split():
+        while len(word) > max_chars:
+            if cur:
+                lines.append(cur)
+                cur = ""
+            lines.append(word[:max_chars])
+            word = word[max_chars:]
+        candidate = f"{cur} {word}".strip()
+        if len(candidate) <= max_chars:
+            cur = candidate
+        else:
+            lines.append(cur)
+            cur = word
+    if cur:
+        lines.append(cur)
+    return lines or [""]
+
+
+def _fit_svg_text(
+    text: str, box_w: float, box_h: float, sizes: tuple[int, ...], char_em: float = 0.57, leading: float = 1.2
+) -> tuple[int, list[str]]:
+    """Pick the largest font size whose wrapped lines fit inside (box_w, box_h).
+
+    Only when even the smallest size cannot hold the text is the last line ellipsised.
+    """
+    for fs in sizes:
+        lines = _wrap_words(text, int(box_w / (fs * char_em)))
+        if len(lines) * fs * leading <= box_h + 0.5:
+            return fs, lines
+    fs = sizes[-1]
+    max_lines = max(1, int((box_h + 0.5) // (fs * leading)))
+    return fs, _wrap_svg_text(text, max_chars=int(box_w / (fs * char_em)), max_lines=max_lines)
+
+
+def _svg_text_lines(
+    lines: list[str], x: float, y: float, fs: int, *, fill: str, family: str, weight: int, leading: float = 1.2,
+    anchor: str = "start",
+) -> str:
+    out = [
+        (
+            f'<text x="{x:.0f}" y="{y:.0f}" fill="{fill}" font-family="{family}" font-size="{fs}" '
+            f'font-weight="{weight}" text-anchor="{anchor}">'
+        )
+    ]
+    for i, line in enumerate(lines):
+        dy = 0 if i == 0 else fs * leading
+        out.append(f'<tspan x="{x:.0f}" dy="{dy:.0f}">{html.escape(line)}</tspan>')
+    out.append("</text>")
+    return "".join(out)
+
+
+def _row_split(count: int) -> list[int]:
+    return {0: [], 1: [1], 2: [2], 3: [3], 4: [2, 2], 5: [3, 2], 6: [3, 3]}.get(count, [3, 3])
+
+
+def _compose_empty_slide_svg(width: int, height: int, title: str) -> str:
+    """Listening state: the slide's visual key, so the empty stage still teaches the room."""
+    s = max(0.55, min(width / 1116, height / 520, 1.25))
+    pad = 2
+    head_fs = round(34 * s)
+    sub_fs = round(21 * s)
+    key = (
+        ("claim", "Claims and evidence", "Stated facts and measurements, attributed to who said them."),
+        ("risk", "Risks and objections", "Challenges raised against a claim, linked with a dashed line."),
+        ("decision", "Decisions", "What the room locks in, set as the anchor of the slide."),
+    )
+    gap = round(28 * s)
+    block_w = (width - 2 * pad - 2 * gap) / 3
+    block_h = round(178 * s)
+    total_h = head_fs * 1.2 + sub_fs * 1.4 + round(44 * s) + block_h
+    top = max(pad, (height - total_h) / 2)
+    parts = [
+        (
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" '
+            f'height="{height}" role="img" aria-label="{html.escape(title, quote=True)}: listening for key concepts">'
+        ),
+        f'<rect x="0" y="0" width="{width}" height="{height}" fill="{_ALABASTER}"/>',
+        _svg_text_lines(["Listening for the first claim"], pad, top + head_fs, head_fs,
+                        fill=_OBSIDIAN, family=FONT_DISPLAY, weight=700),
+        _svg_text_lines(["Each point the room makes lands here, with the person who made it."], pad,
+                        top + head_fs * 1.2 + sub_fs * 1.3, sub_fs, fill=_SLATE, family=FONT_BODY, weight=400),
+    ]
+    by = top + head_fs * 1.2 + sub_fs * 1.4 + round(44 * s)
+    inner = round(22 * s)
+    for i, (kind, name, desc) in enumerate(key):
+        datum, _fill, ink, _ = _SLIDE_KIND_STYLE[kind]
+        bx = pad + i * (block_w + gap)
+        parts.append(
+            f'<rect x="{bx:.0f}" y="{by:.0f}" width="{block_w:.0f}" height="{block_h}" fill="none" '
+            f'stroke="{_HAIRLINE}" stroke-width="1" stroke-dasharray="6 6"/>'
+        )
+        parts.append(f'<rect x="{bx:.0f}" y="{by:.0f}" width="{block_w:.0f}" height="4" fill="{datum}"/>')
+        name_fs = round(22 * s)
+        parts.append(_svg_text_lines([name], bx + inner, by + 4 + inner + name_fs, name_fs,
+                                     fill=ink, family=FONT_BODY, weight=700))
+        desc_fs, desc_lines = _fit_svg_text(
+            desc, block_w - 2 * inner, block_h - 4 - 2 * inner - name_fs * 1.6,
+            tuple(round(v * s) for v in (19, 18, 17, 16, 15)), char_em=0.53, leading=1.35,
+        )
+        parts.append(_svg_text_lines(desc_lines, bx + inner, by + 4 + inner + name_fs * 1.4 + desc_fs * 1.2,
+                                     desc_fs, fill=_SLATE, family=FONT_BODY, weight=400, leading=1.35))
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def _compose_slide_svg(slide: ConceptSlide, width: int, height: int) -> str:
+    nodes = slide.nodes[:6]
+    if not nodes:
+        return _compose_empty_slide_svg(width, height, slide.title)
+
+    base_s = max(0.55, min(width / 1116, height / 520, 1.25))
+    pad = 2  # keep 1px hairlines and 4px datum bars inside the viewBox
+    leading = 1.18
+    char_em = 0.56
+
+    # The room's latest decision becomes a full-width anchor band under the argument.
+    anchor_idx: int | None = None
+    if len(nodes) >= 2:
+        for idx in range(len(nodes) - 1, -1, -1):
+            if nodes[idx].kind == "decision":
+                anchor_idx = idx
+                break
+    upper = [n for i, n in enumerate(nodes) if i != anchor_idx]
+    rows = _row_split(len(upper))
+    widest = max(rows) if rows else 1
+    sparse = anchor_idx is None and len(rows) == 1  # one row only: give it more presence
+    type_scale = {
+        1: (48, 44, 40, 36, 32),
+        2: (40, 38, 36, 34, 32, 28) if sparse else (36, 34, 32, 30, 28, 26),
+        3: (30, 28, 26, 24, 22, 20),
+    }
+
+    # Shrink the whole composition (type, gaps, padding) until it fits the canvas height.
+    for attempt in range(8):
+        s = base_s * (0.92**attempt)
+        row_gap = round(84 * s)
+        inner = round(22 * s)
+        meta_fs = round(19 * s)
+        col_gap = round(112 * s)
+
+        # Measure: fit every label at its column width, then size each row to its tallest block.
+        chrome_h = 4 + inner + meta_fs + round(16 * s) + inner  # datum, padding, speaker row, gap, padding
+        fitted: dict[str, tuple[int, list[str]]] = {}
+        boxes: dict[str, tuple[float, float, float, float]] = {}
+        row_specs: list[tuple[list[SlideNode], float, float]] = []
+        cursor = 0
+        for count in rows:
+            row_nodes = upper[cursor : cursor + count]
+            cursor += count
+            box_w = (width - 2 * pad - col_gap * (count - 1)) / count
+            sizes = tuple(max(14, round(v * s)) for v in type_scale.get(widest, type_scale[3]))
+            max_text_h = sizes[0] * leading * (4 if count >= 3 else 3)
+            # One type size per row: the largest size at which every block in the row fits.
+            row_fs = min(
+                _fit_svg_text(n.label, box_w - 2 * inner, max_text_h, sizes, char_em, leading)[0] for n in row_nodes
+            )
+            row_text_h = 0.0
+            for node in row_nodes:
+                fs, lines = _fit_svg_text(
+                    node.label, box_w - 2 * inner, max_text_h, tuple(v for v in sizes if v <= row_fs), char_em, leading
+                )
+                fitted[node.id] = (fs, lines)
+                row_text_h = max(row_text_h, len(lines) * fs * leading)
+            min_h = round((250 if sparse else 150) * s)
+            row_specs.append((row_nodes, box_w, max(min_h, chrome_h + row_text_h)))
+        anchor_h = 0.0
+        if anchor_idx is not None:
+            a_node = nodes[anchor_idx]
+            sizes = tuple(max(14, round(v * s)) for v in (36, 34, 32, 30, 28, 26))
+            fs, lines = _fit_svg_text(
+                a_node.label, width - 2 * pad - 2 * inner, sizes[0] * leading * 2, sizes, char_em, leading
+            )
+            fitted[a_node.id] = (fs, lines)
+            anchor_h = max(round(120 * s), chrome_h + len(lines) * fs * leading)
+
+        comp_h = sum(h for _, _, h in row_specs) + row_gap * max(0, len(row_specs) - 1)
+        if anchor_idx is not None:
+            comp_h += (row_gap if row_specs else 0) + anchor_h
+        top = pad + max(0.0, (height - 2 * pad - comp_h) / 2)
+
+        y_cursor = top
+        for row_nodes, box_w, row_h in row_specs:
+            for c, node in enumerate(row_nodes):
+                boxes[node.id] = (pad + c * (box_w + col_gap), y_cursor, box_w, row_h)
+            y_cursor += row_h + row_gap
+        if anchor_idx is not None:
+            boxes[nodes[anchor_idx].id] = (pad, y_cursor, width - 2 * pad, anchor_h)
+        if comp_h <= height - 2 * pad:
+            break
+
+    label_fs = round(18 * s)
+    parts: list[str] = [
+        (
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" '
+            f'height="{height}" role="img" aria-label="{html.escape(slide.title, quote=True)}">'
+        ),
+        (
+            "<defs>"
+            '<marker id="rc-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" '
+            f'markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="{_SLATE}"/></marker>'
+            '<marker id="rc-arrow-risk" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" '
+            f'markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="{_VERMILION}"/></marker>'
+            "</defs>"
+        ),
+        f'<rect x="0" y="0" width="{width}" height="{height}" fill="{_ALABASTER}"/>',
+    ]
+
+    kinds = {n.id: n.kind for n in nodes}
+    for edge in slide.edges:
+        if edge.src not in boxes or edge.dst not in boxes:
+            continue
+        sx, sy, sw, sh = boxes[edge.src]
+        dx, dy, dw, dh = boxes[edge.dst]
+        risky = kinds.get(edge.dst) == "risk"
+        stroke = _VERMILION if risky else _SLATE
+        ink = _VERMILION_INK if risky else _SLATE
+        dash = ' stroke-dasharray="9 7"' if risky else ""
+        marker = "url(#rc-arrow-risk)" if risky else "url(#rc-arrow)"
+        lbl = html.escape(edge.label or "")
+        if abs(sy - dy) < 1:
+            # Same row: horizontal run at the claim line, label set above it.
+            ly = sy + sh * 0.45
+            if sx < dx:
+                x1, x2 = sx + sw, dx - 2
+            else:
+                x1, x2 = sx, dx + dw + 2
+            d = f"M{x1:.0f} {ly:.0f} H{x2:.0f}"
+            tx, ty, anchor = (x1 + x2) / 2, ly - round(12 * s), "middle"
+        else:
+            down = dy > sy
+            sx_c = sx + sw / 2
+            y1 = sy + sh if down else sy
+            y2 = dy - 2 if down else dy + dh + 2
+            # Land straight into a wide anchor when the source sits above it.
+            dx_c = min(max(sx_c, dx + 40 * s), dx + dw - 40 * s)
+            if abs(dx_c - sx_c) < 1:
+                d = f"M{sx_c:.0f} {y1:.0f} V{y2:.0f}"
+            else:
+                mid = (y1 + y2) / 2
+                d = f"M{sx_c:.0f} {y1:.0f} V{mid:.0f} H{dx_c:.0f} V{y2:.0f}"
+            tx, ty, anchor = sx_c + round(14 * s), (y1 + y2) / 2 + label_fs * 0.35, "start"
+        parts.append(
+            f'<path d="{d}" fill="none" stroke="{stroke}" stroke-width="2"{dash} marker-end="{marker}"/>'
+        )
+        if lbl:
+            parts.append(
+                f'<text x="{tx:.0f}" y="{ty:.0f}" text-anchor="{anchor}" fill="{ink}" '
+                f'font-family="{FONT_BODY}" font-size="{label_fs}">{lbl}</text>'
+            )
+
+    for i, node in enumerate(nodes):
+        x, y, w, h = boxes[node.id]
+        datum, fill, ink, kind_name = _SLIDE_KIND_STYLE.get(node.kind, _SLIDE_KIND_STYLE["claim"])
+        is_anchor = i == anchor_idx
+        parts.append(
+            f'<g data-kind="{html.escape(node.kind, quote=True)}">'
+            f'<rect x="{x:.0f}" y="{y:.0f}" width="{w:.0f}" height="{h:.0f}" fill="{fill}"'
+            + (f' stroke="{_HAIRLINE}" stroke-width="1"' if is_anchor else "")
+            + "/>"
+            f'<rect x="{x:.0f}" y="{y:.0f}" width="{w:.0f}" height="4" fill="{datum}"/>'
+        )
+        meta_y = y + 4 + inner + meta_fs * 0.8
+        parts.append(_svg_text_lines([node.speaker], x + inner, meta_y, meta_fs,
+                                     fill=_SLATE, family=FONT_BODY, weight=400))
+        parts.append(_svg_text_lines([kind_name], x + w - inner, meta_y, meta_fs,
+                                     fill=ink, family=FONT_BODY, weight=700, anchor="end"))
+        fs, lines = fitted[node.id]
+        text_top = meta_y + round(16 * s)
+        parts.append(_svg_text_lines(lines, x + inner, text_top + fs * 0.95, fs,
+                                     fill=_OBSIDIAN, family=FONT_BODY, weight=700, leading=leading))
+        parts.append("</g>")
+
+    parts.append("</svg>")
+    return "".join(parts)
 
 
 # ---------------------------------------------------------------------------
@@ -2086,7 +2338,7 @@ def _classify_theme(text: str) -> str:
 
 
 def _extract_concise_concept_label(text: str) -> str:
-    """Distill a spoken sentence into a clean 4-9 word slide node label without inventing numbers."""
+    """Distill a spoken sentence into a clean slide node label (at most 18 words) without inventing numbers."""
     # Strip spoken email addresses so slide concepts stay focused on ideas/decisions
     cleaned = _LITERAL_EMAIL_RE.sub("", text)
     cleaned = re.sub(
@@ -2109,8 +2361,8 @@ def _extract_concise_concept_label(text: str) -> str:
         flags=re.IGNORECASE,
     ).strip()
     words = chosen.split()
-    if len(words) > 9:
-        chosen = " ".join(words[:9]).rstrip(",;:") + "…"
+    if len(words) > 18:
+        chosen = " ".join(words[:18]).rstrip(",;:") + "…"
     return chosen
 
 
@@ -2660,10 +2912,12 @@ class RoomCopilot:
 
     def render_projector_dashboard_html(self) -> str:
         """
-        Render a unified, broadcast-clean 1920x1200 3-zone Projector View:
-          - Top-Left: Active Reference + "Preloaded Ahead of Time" pills
-          - Bottom-Left: Live Concept Slide SVG/Card Preview
-          - Right: Live Email Draft Compose Card + Big High-Contrast Approval Prompt Banner
+        Render the 1920x1200 split-field Projector View as one self-contained HTML file:
+          - Left stage (alabaster): room header, active reference with preloaded tabs,
+            live concept slide SVG, chapter strip with injection-shield status.
+          - Right field (Ulm cobalt-slate): outgoing email dispatch ledger with a flush,
+            full-bleed confirmation interlock gate at the bottom.
+        Fonts are the vendored OFL faces embedded as base64; no network requests.
         """
         state = self.get_state()
         sess = state["session"]
@@ -2677,416 +2931,469 @@ class RoomCopilot:
 
         esc = lambda s: html.escape(str(s), quote=True)
 
-        # Participant pills
-        participant_pills = "".join(
-            f'<span class="pill pill-participant">{esc(p)}</span>'
-            for p in (sess["participants"] or ["Room"])
-        )
+        participants = sess["participants"] or ["Room"]
+        turn_count = sess["turn_count"]
+        room_name = sess["room_name"] or "Omarchy Ambient Room Co-Pilot"
 
-        # Zone 1 (Top-Left): Active Reference + Preloaded Ahead of Time pills
+        # --- Active reference ------------------------------------------------
+        source_names = {"wikipedia": "Wikipedia", "web": "Web", "doc": "Document"}
         if active_ref:
             ref_html = (
-                f'<div class="ref-card">'
-                f'<div class="ref-top">'
-                f'<span class="ref-title">{esc(active_ref["entity"])}</span>'
-                f'<span class="badge badge-cyan">{esc(active_ref["source_kind"].upper())} · '
-                f'{active_ref["fetched_ms"]:.1f} ms</span>'
-                f"</div>"
+                f'<article class="ref" title="{esc(active_ref["rationale"])}">'
+                '<div class="ref-head">'
+                f'<h2 class="ref-title">{esc(active_ref["entity"])}</h2>'
+                '<p class="ref-source">'
+                f'{esc(source_names.get(active_ref["source_kind"], active_ref["source_kind"]))} '
+                f'<span class="mono">{active_ref["fetched_ms"]:.1f} ms</span>'
+                "</p>"
+                "</div>"
                 f'<p class="ref-summary">{esc(active_ref["cached_summary"])}</p>'
-                f'<div class="ref-meta">'
-                f'<span class="ref-url">{esc(active_ref["cached_url"])}</span>'
-                f'<span class="ref-rationale">{esc(active_ref["rationale"])}</span>'
-                f"</div>"
-                f"</div>"
+                '<p class="ref-meta">'
+                f'<span class="ref-url mono">{esc(active_ref["cached_url"])}</span>'
+                "</p>"
+                "</article>"
             )
         else:
             ref_html = (
-                '<div class="ref-card ref-empty">'
-                '<p class="muted">Listening to room context — references will snap in here automatically.</p>'
-                "</div>"
+                '<article class="ref ref-empty">'
+                '<div class="ref-head"><h2 class="ref-title">No reference on screen yet</h2></div>'
+                '<p class="ref-summary">Name a tool, paper or standard and its summary opens here, '
+                "fetched before anyone has to ask.</p>"
+                "</article>"
             )
 
-        preload_pills_list: list[str] = []
-        for cand in candidates[-8:]:
-            cls = "preload-pill preload-active" if cand["consumed"] else "preload-pill preload-ready"
-            tag = "ACTIVE" if cand["consumed"] else "PRELOADED"
-            preload_pills_list.append(
-                f'<span class="{cls}" title="{esc(cand["rationale"])}">'
-                f'<span class="preload-tag">{tag}</span> '
-                f'{esc(cand["entity"])} '
-                f'<span class="preload-conf">{int(cand["confidence"] * 100)}%</span>'
-                f"</span>"
+        active_entity = active_ref["entity"] if active_ref else None
+        # The active reference leads; the most recent other prefetches follow (4 tabs fit at room scale).
+        active_cands = [c for c in candidates if c["entity"] == active_entity][-1:]
+        shown = active_cands + [c for c in candidates if c["entity"] != active_entity][-(4 - len(active_cands)):]
+        tabs: list[str] = []
+        for cand in shown:
+            if cand["entity"] == active_entity:
+                tab_state = "active"
+            elif cand["consumed"]:
+                tab_state = "used"
+            else:
+                tab_state = "ready"
+            tabs.append(
+                f'<li class="tab tab-{tab_state}" data-state="{tab_state}" title="{esc(cand["rationale"])}"'
+                + (' aria-current="true"' if tab_state == "active" else "")
+                + f'>{esc(cand["entity"])} <span class="mono tab-conf">{int(cand["confidence"] * 100)}%</span></li>'
             )
-        preload_pills_html = (
-            "".join(preload_pills_list)
-            if preload_pills_list
-            else '<span class="muted">Predicting upcoming entities...</span>'
+        tabs_html = "".join(tabs)
+        hit_pct = int(round(float(metrics.get("hit_rate", 0.0)) * 100))
+        cached_count = int(metrics.get("cached_count", 0) or 0)
+        tab_meta = (
+            f'<p class="tab-meta"><span class="mono">{cached_count}</span> cached, '
+            f'<span class="mono">{hit_pct}%</span> hit</p>'
+            if cached_count
+            else ""
         )
 
-        # Zone 2 (Bottom-Left): Live Concept Slide SVG/Card Preview
+        # --- Concept slide ---------------------------------------------------
         if active_slide_obj is not None:
-            slide_svg = active_slide_obj.to_svg(width=920, height=320)
-            chapter_pills = "".join(
-                f'<span class="chapter-pill {"chapter-active" if s.chapter_index == active_slide_obj.chapter_index else ""}">'
-                f'#{s.chapter_index} {esc(s.title[:28])}</span>'
-                for s in self._slides
-            )
+            slide_svg = active_slide_obj.to_svg(width=1116, height=520)
+            slide_title = active_slide_obj.title
             slide_speakers = ", ".join(active_slide_obj.speakers) or "Room"
-            slide_html = (
-                f'<div class="slide-header">'
-                f'<div>'
-                f'<span class="badge badge-indigo">SLIDE {active_slide_obj.chapter_index} / {len(self._slides)}</span> '
-                f'<span class="badge badge-slate">{esc(active_slide_obj.archetype.replace("_", " ").upper())}</span>'
-                f'<h2 class="slide-title">{esc(active_slide_obj.title)}</h2>'
-                f"</div>"
-                f'<div class="slide-speakers">Attributed: {esc(slide_speakers)}</div>'
-                f"</div>"
-                f'<div class="slide-canvas">{slide_svg}</div>'
-                f'<div class="slide-takeaway">'
-                f'<span class="takeaway-label">TAKEAWAY</span> '
-                f'{esc(active_slide_obj.takeaway or "Synthesizing key room decisions...")}'
-                f"</div>"
-                f'<div class="chapter-strip">{chapter_pills}</div>'
+            slide_byline = f'<p class="slide-byline">{esc(slide_speakers)}</p>'
+        else:
+            slide_svg = ConceptSlide(
+                slide_id="empty", chapter_index=0, title="Live Concept Slide"
+            ).to_svg(width=1116, height=520)
+            slide_title = ""
+            slide_byline = ""
+
+        chapters = self._slides[-4:]
+        chapter_html = "".join(
+            f'<li class="chapter{" chapter-active" if active_slide_obj is not None and s.chapter_index == active_slide_obj.chapter_index else ""}"'
+            + (
+                ' aria-current="true"'
+                if active_slide_obj is not None and s.chapter_index == active_slide_obj.chapter_index
+                else ""
+            )
+            + f'><span class="chapter-no">{s.chapter_index:02d}</span> {esc(s.title)}</li>'
+            for s in chapters
+        )
+        if not chapter_html:
+            chapter_html = '<li class="chapter chapter-placeholder">Chapters are kept here as the topic moves on</li>'
+
+        if blocked_count > 0:
+            shield_html = (
+                '<p class="shield shield-alert" role="status">'
+                '<span class="shield-mark" aria-hidden="true"></span>'
+                f'<span class="mono">{blocked_count}</span> injected '
+                f'{"instruction" if blocked_count == 1 else "instructions"} blocked</p>'
             )
         else:
-            empty_svg = ConceptSlide(slide_id="empty", chapter_index=0, title="Live Concept Slide").to_svg(width=920, height=320)
-            slide_html = (
-                '<div class="slide-header">'
-                '<h2 class="slide-title">Live Concept Slide</h2>'
-                '<span class="badge badge-slate">STANDBY</span>'
-                "</div>"
-                f'<div class="slide-canvas">{empty_svg}</div>'
-                '<div class="slide-takeaway">'
-                '<span class="takeaway-label">TAKEAWAY</span> Waiting for first substantive topic.'
-                "</div>"
+            shield_html = (
+                '<p class="shield shield-ok" role="status">'
+                '<span class="shield-mark" aria-hidden="true"></span>Injection shield active</p>'
             )
 
-        # Zone 3 (Right): Live Email Draft Compose Card + Big High-Contrast Approval Prompt Banner
-        to_pills = (
-            "".join(f'<span class="email-pill email-to">{esc(e)}</span>' for e in draft["to"])
+        # --- Outgoing dispatch -----------------------------------------------
+        to_html = (
+            "".join(f'<span class="addr mono">{esc(e)}</span>' for e in draft["to"])
             if draft["to"]
-            else '<span class="muted">Speak an email address aloud...</span>'
+            else '<span class="ledger-empty">Say an address aloud to add it</span>'
         )
-        cc_pills = (
-            "".join(f'<span class="email-pill email-cc">{esc(e)}</span>' for e in draft["cc"])
+        cc_html = (
+            "".join(f'<span class="addr mono">{esc(e)}</span>' for e in draft["cc"])
             if draft["cc"]
-            else '<span class="muted">None</span>'
+            else '<span class="ledger-empty">No one</span>'
         )
+
+        speaker_re = re.compile(r"^([A-Z][\w.'\- ]{0,30}):\s+(.*)$", re.DOTALL)
+
+        def _speaker_line(text: str) -> str:
+            m = speaker_re.match(text)
+            if m:
+                return f'<b class="who">{esc(m.group(1))}</b> {esc(m.group(2))}'
+            return esc(text)
+
+        bullets = draft["body_bullets"][-4:]
         bullets_html = (
-            "".join(f"<li>{esc(b)}</li>" for b in draft["body_bullets"])
-            if draft["body_bullets"]
-            else '<li class="muted">Capturing follow-ups and decisions in real time...</li>'
+            "".join(f"<li>{_speaker_line(b)}</li>" for b in bullets)
+            if bullets
+            else '<li class="ledger-empty">Decisions and follow-ups are summarised here as they are said</li>'
         )
-        actions_html = (
-            "".join(
-                f'<div class="action-row">'
-                f'<span class="action-owner">{esc(item.get("owner", "Team"))}</span>'
-                f'<span class="action-task">{esc(item.get("task", ""))}</span>'
-                + (
-                    f'<span class="action-due">{esc(item["due"])}</span>'
-                    if item.get("due")
-                    else ""
-                )
-                + "</div>"
-                for item in draft["action_items"]
-            )
-            if draft["action_items"]
-            else '<div class="muted">No explicit action items yet.</div>'
+        actions = draft["action_items"][-3:]
+        actions_html = "".join(
+            '<li class="action">'
+            f'<b class="who">{esc(item.get("owner", "Team"))}</b>'
+            f'<span class="action-task">{esc(item.get("task", ""))}</span>'
+            + (f'<span class="action-due mono">{esc(item["due"])}</span>' if item.get("due") else "")
+            + "</li>"
+            for item in actions
         )
+        actions_block = f'<ul class="actions" aria-label="Action items">{actions_html}</ul>' if actions else ""
 
         status = draft["status"]
-        status_badge_cls = {
-            "awaiting_confirmation": "badge-amber",
-            "confirmed": "badge-emerald",
-            "staged": "badge-emerald",
-            "sent": "badge-emerald",
-            "cancelled": "badge-rose",
-        }.get(status, "badge-slate")
+        status_names = {
+            "drafting": "Drafting",
+            "awaiting_confirmation": "Awaiting approval",
+            "confirmed": "Approved",
+            "staged": "Staged",
+            "sent": "Sent",
+            "cancelled": "Cancelled",
+        }
+        recipient_count = len(draft["to"]) + len(draft["cc"])
+        recipients_word = f'{recipient_count} {"recipient" if recipient_count == 1 else "recipients"}'
+        confirmed_by = draft.get("confirmed_by") or "the room"
 
-        if status == "awaiting_confirmation" and room_prompt:
-            banner_cls = "approval-banner banner-awaiting"
-            banner_kicker = f"EXPLICIT APPROVAL REQUIRED · {esc(self._active_approval_id or 'GATE')}"
-            banner_text = esc(room_prompt)
-            banner_hints = (
-                '<div class="approval-hints">'
-                '<span class="hint-btn hint-approve">Say "Yes, go ahead and send"</span>'
-                '<span class="hint-btn hint-edit">Say "Hold on, add ..."</span>'
-                '<span class="hint-btn hint-cancel">Say "No, cancel"</span>'
+        icon_lock = (
+            '<svg class="gate-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" '
+            'height="10" rx="1"/><path d="M8 11V7.5a4 4 0 0 1 8 0V11"/></svg>'
+        )
+        icon_check = '<svg class="gate-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 12.5l5 5L19.5 7"/></svg>'
+        icon_cross = '<svg class="gate-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>'
+
+        if status == "awaiting_confirmation":
+            gate_state = "awaiting"
+            prompt = room_prompt or draft.get("prompt_question") or ""
+            recipient_spans = [f'<span class="mono">{esc(e)}</span>' for e in draft["to"]] + [
+                f'<span class="mono">{esc(e)}</span> (cc)' for e in draft["cc"]
+            ]
+            gate_inner = (
+                '<span class="sr-only">EXPLICIT APPROVAL REQUIRED.'
+                + (f" {esc(prompt)}" if prompt else "")
+                + "</span>"
+                f'<p class="gate-head">Confirm before sending to {esc(recipients_word)}</p>'
+                + (f'<p class="gate-recipients">{", ".join(recipient_spans)}</p>' if recipient_spans else "")
+                + '<div class="cues">'
+                '<span class="cue cue-primary">Say “Send it”</span>'
+                '<span class="cue">“Hold on, add…” to edit</span>'
+                '<span class="cue">“Cancel”</span>'
                 "</div>"
             )
-        elif status in ("staged", "sent"):
-            banner_cls = "approval-banner banner-approved"
-            banner_kicker = f"HUMAN CONFIRMED BY {esc(draft.get('confirmed_by') or 'ROOM').upper()}"
-            banner_text = esc(room_prompt or f"Email {status} safely.")
-            banner_hints = '<div class="approval-hints"><span class="hint-btn hint-approve">Audit logged · Zero unapproved sends</span></div>'
+        elif status in ("confirmed", "staged", "sent"):
+            gate_state = "approved"
+            head = {
+                "sent": f"Sent to {recipients_word}",
+                "staged": f"Approved, staged for {recipients_word}",
+                "confirmed": f"Approved for {recipients_word}",
+            }[status]
+            gate_inner = (
+                f'<p class="gate-head">{icon_check}{esc(head)}</p>'
+                f'<p class="gate-text">Confirmed by {esc(confirmed_by)} in the room.</p>'
+            )
         elif status == "cancelled":
-            banner_cls = "approval-banner banner-cancelled"
-            banner_kicker = "DRAFT CANCELLED"
-            banner_text = esc(room_prompt or "Email draft cancelled — nothing was sent.")
-            banner_hints = ""
+            gate_state = "cancelled"
+            gate_inner = (
+                f'<p class="gate-head">{icon_cross}Draft cancelled</p>'
+                f'<p class="gate-text">{esc(room_prompt or "Nothing was sent.")}</p>'
+            )
         else:
-            banner_cls = "approval-banner banner-idle"
-            banner_kicker = "SAFETY GATE ARMED · NEVER AUTO-SENDS"
-            banner_text = "Speak recipients & follow-ups aloud — confirmation banner appears here before anything leaves the room."
-            banner_hints = ""
+            gate_state = "armed"
+            gate_inner = (
+                f'<p class="gate-head">{icon_lock}Safety interlock armed</p>'
+                '<p class="gate-text">Nothing sends without room approval.</p>'
+            )
 
-        shield_badge = (
-            f'<span class="badge badge-rose">INJECTION SHIELD: {blocked_count} BLOCKED</span>'
-            if blocked_count > 0
-            else '<span class="badge badge-emerald">INJECTION SHIELD: ACTIVE</span>'
+        approval_attr = (
+            f' data-approval-id="{esc(self._active_approval_id)}"'
+            if self._active_approval_id and gate_state == "awaiting"
+            else ""
         )
-
-        hit_pct = int(round(float(metrics.get("hit_rate", 0.0)) * 100))
 
         return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>{esc(sess["room_name"] or "Omarchy Ambient Room")} — Projector Co-Pilot</title>
+<title>{esc(room_name)} — Projector Co-Pilot</title>
 <style>
+{projector_font_face_css()}
   :root {{
-    --bg: #060b16;
-    --panel: #0d1526;
-    --panel-alt: #111c33;
-    --border: #1e293b;
-    --text: #f8fafc;
-    --muted: #94a3b8;
-    --cyan: #22d3ee;
-    --indigo: #818cf8;
-    --emerald: #34d399;
-    --amber: #fbbf24;
-    --rose: #fb7185;
+    --alabaster: {_ALABASTER};
+    --hairline: {_HAIRLINE};
+    --obsidian: {_OBSIDIAN};
+    --slate: {_SLATE};
+    --paper: {_PAPER};
+    --ulm: {_ULM_SLATE};
+    --ulm-deep: #0D1829;
+    --ulm-rule: rgba(148, 163, 184, 0.28);
+    --ice: {_ICE};
+    --ink-light: #F2F4F0;
+    --cobalt: {_COBALT};
+    --cobalt-tint: {_COBALT_TINT};
+    --vermilion: {_VERMILION};
+    --vermilion-ink: {_VERMILION_INK};
+    --emerald: {_EMERALD};
+    --crimson-muted: #4A2228;
+    --font-display: {FONT_DISPLAY};
+    --font-body: {FONT_BODY};
+    --font-mono: {FONT_MONO};
   }}
-  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
-  html, body {{
-    width: 100%;
+  *, *::before, *::after {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  html {{ background: var(--alabaster); scrollbar-color: var(--hairline) var(--alabaster); }}
+  body {{
     min-height: 100vh;
-    background: var(--bg);
-    color: var(--text);
-    font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    line-height: 1.45;
+    background: var(--alabaster);
+    color: var(--obsidian);
+    font-family: var(--font-body);
+    font-size: 22px;
+    line-height: 1.4;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
   }}
+  ::selection {{ background: var(--cobalt); color: #FFFFFF; }}
+  .dispatch ::selection {{ background: var(--ink-light); color: var(--ulm); }}
+  ::-webkit-scrollbar {{ width: 10px; height: 10px; }}
+  ::-webkit-scrollbar-track {{ background: transparent; }}
+  ::-webkit-scrollbar-thumb {{ background: var(--hairline); }}
+  :focus-visible {{ outline: 3px solid var(--cobalt); outline-offset: 3px; }}
+  .dispatch :focus-visible {{ outline-color: var(--ink-light); }}
+  .mono {{ font-family: var(--font-mono); font-variant-numeric: tabular-nums; }}
+  .sr-only {{
+    position: absolute; width: 1px; height: 1px; overflow: hidden;
+    clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap;
+  }}
+
   .projector-shell {{
-    width: 100%;
-    max-width: 1920px;
-    min-height: 100vh;
-    margin: 0 auto;
-    padding: 20px 24px;
-    display: grid;
-    grid-template-columns: 1.15fr 0.85fr;
-    grid-template-rows: auto minmax(280px, 0.42fr) minmax(440px, 0.58fr);
-    gap: 18px;
+    width: 100%; max-width: 1920px; min-height: 100vh; margin: 0 auto;
+    display: grid; grid-template-columns: 64fr 36fr;
   }}
-  .topbar {{
-    grid-column: 1 / -1;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 16px;
-    padding: 14px 20px;
-    background: linear-gradient(90deg, #0f172a 0%, #111c36 100%);
-    border: 1px solid var(--border);
-    border-radius: 14px;
+
+  /* Left field: the living-room stage */
+  .stage {{
+    background: var(--alabaster);
+    padding: 44px 56px 0;
+    display: flex; flex-direction: column; min-width: 0;
   }}
-  .topbar-left {{ display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }}
-  .live-dot {{
-    width: 12px; height: 12px; border-radius: 50%;
-    background: var(--emerald); box-shadow: 0 0 12px var(--emerald);
-    display: inline-block;
+  .stage-head {{
+    display: flex; align-items: baseline; justify-content: space-between; gap: 40px;
   }}
-  .room-title {{ font-size: 22px; font-weight: 800; letter-spacing: -0.02em; }}
-  .topbar-right {{ display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }}
-  .panel {{
-    background: var(--panel);
-    border: 1px solid var(--border);
-    border-radius: 16px;
-    padding: 18px 20px;
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-    overflow: hidden;
+  .room-title {{
+    font-family: var(--font-display); font-weight: 700; font-size: 46px; line-height: 1.05;
+    letter-spacing: -0.025em; text-wrap: balance; min-width: 0;
   }}
-  .zone-reference {{ grid-column: 1; grid-row: 2; }}
-  .zone-slide {{ grid-column: 1; grid-row: 3; }}
-  .zone-email {{ grid-column: 2; grid-row: 2 / 4; justify-content: space-between; }}
-  .zone-heading {{
-    display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em;
-    color: var(--muted);
+  .room-meta {{ display: flex; gap: 32px; color: var(--slate); font-size: 22px; white-space: nowrap; }}
+  .turns {{ font-variant-numeric: tabular-nums; }}
+
+  .zone-reference {{ padding-top: 34px; }}
+  .ref {{ border-top: 4px solid var(--cobalt); padding-top: 18px; }}
+  .ref-empty {{ border-top-color: var(--hairline); }}
+  .ref-head {{ display: flex; align-items: baseline; justify-content: space-between; gap: 24px; }}
+  .ref-title {{
+    font-family: var(--font-display); font-weight: 700; font-size: 34px; line-height: 1.1;
+    letter-spacing: -0.025em;
   }}
-  .pill, .badge {{
-    display: inline-flex; align-items: center; gap: 6px;
-    padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 700;
+  .ref-source {{ color: var(--slate); font-size: 20px; white-space: nowrap; }}
+  .ref-source .mono {{ color: var(--obsidian); margin-left: 10px; }}
+  .ref-summary {{ margin-top: 10px; font-size: 24px; line-height: 1.38; max-width: 66ch; }}
+  .ref-meta {{
+    margin-top: 12px; display: flex; justify-content: space-between; align-items: baseline;
+    gap: 24px; font-size: 18px; color: var(--slate);
   }}
-  .pill-participant {{ background: #1e293b; color: #e2e8f0; border: 1px solid #334155; }}
-  .badge-cyan {{ background: rgba(34, 211, 238, 0.14); color: var(--cyan); border: 1px solid rgba(34, 211, 238, 0.35); }}
-  .badge-indigo {{ background: rgba(129, 140, 248, 0.16); color: var(--indigo); border: 1px solid rgba(129, 140, 248, 0.35); }}
-  .badge-emerald {{ background: rgba(52, 211, 153, 0.15); color: var(--emerald); border: 1px solid rgba(52, 211, 153, 0.38); }}
-  .badge-amber {{ background: rgba(251, 191, 36, 0.16); color: var(--amber); border: 1px solid rgba(251, 191, 36, 0.45); }}
-  .badge-rose {{ background: rgba(251, 113, 133, 0.16); color: var(--rose); border: 1px solid rgba(251, 113, 133, 0.45); }}
-  .badge-slate {{ background: #1e293b; color: #cbd5e1; border: 1px solid #334155; }}
-  .ref-card {{
-    background: var(--panel-alt); border: 1px solid #26354f; border-radius: 12px;
-    padding: 14px 16px; display: flex; flex-direction: column; gap: 8px;
+  .ref-url {{ color: var(--cobalt); overflow-wrap: anywhere; }}
+
+  .tabs-row {{
+    margin-top: 24px; display: flex; align-items: stretch; justify-content: space-between; gap: 24px;
+    border-bottom: 1px solid var(--hairline);
   }}
-  .ref-top {{ display: flex; align-items: center; justify-content: space-between; gap: 10px; }}
-  .ref-title {{ font-size: 20px; font-weight: 800; color: #f8fafc; }}
-  .ref-summary {{ font-size: 15px; color: #cbd5e1; }}
-  .ref-meta {{ display: flex; justify-content: space-between; gap: 12px; font-size: 12px; color: var(--muted); flex-wrap: wrap; }}
-  .ref-url {{ color: var(--cyan); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }}
-  .preload-section {{ display: flex; flex-direction: column; gap: 8px; }}
-  .preload-label {{ font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--cyan); }}
-  .preload-strip {{ display: flex; flex-wrap: wrap; gap: 8px; }}
-  .preload-pill {{
-    display: inline-flex; align-items: center; gap: 6px; padding: 6px 11px;
-    border-radius: 999px; font-size: 13px; font-weight: 600;
+  .tabs {{ list-style: none; display: flex; gap: 40px; min-width: 0; min-height: 1px; overflow: hidden; }}
+  .tab {{ padding: 10px 0 14px; font-size: 22px; white-space: nowrap; color: var(--obsidian); }}
+  .tab-conf {{ color: var(--slate); font-size: 19px; margin-left: 6px; }}
+  .tab-ready {{ color: var(--slate); }}
+  .tab-active {{ font-weight: 700; box-shadow: inset 0 -3px 0 var(--cobalt); }}
+  .tab-active .tab-conf {{ color: var(--cobalt); font-weight: 700; }}
+  .tab-meta {{ align-self: center; color: var(--slate); font-size: 18px; white-space: nowrap; padding-bottom: 4px; }}
+
+  .zone-slide {{ padding-top: 34px; display: flex; flex-direction: column; flex: 1; min-height: 0; }}
+  .slide-head {{ display: flex; align-items: baseline; justify-content: space-between; gap: 24px; }}
+  .slide-title {{
+    font-family: var(--font-display); font-weight: 700; font-size: 32px; line-height: 1.1;
+    letter-spacing: -0.025em; text-wrap: balance;
   }}
-  .preload-ready {{ background: rgba(34, 211, 238, 0.10); border: 1px solid rgba(34, 211, 238, 0.35); color: #cffafe; }}
-  .preload-active {{ background: rgba(52, 211, 153, 0.14); border: 1px solid rgba(52, 211, 153, 0.45); color: #d1fae5; }}
-  .preload-tag {{ font-size: 10px; font-weight: 800; letter-spacing: 0.06em; opacity: 0.85; }}
-  .preload-conf {{ font-size: 11px; opacity: 0.75; }}
-  .slide-header {{ display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }}
-  .slide-title {{ font-size: 21px; font-weight: 800; margin-top: 6px; }}
-  .slide-speakers {{ font-size: 13px; color: var(--muted); text-align: right; }}
-  .slide-canvas {{ border-radius: 12px; overflow: hidden; border: 1px solid #1e293b; background: #0b1220; }}
-  .slide-takeaway {{
-    background: rgba(129, 140, 248, 0.12); border: 1px solid rgba(129, 140, 248, 0.32);
-    border-radius: 10px; padding: 10px 14px; font-size: 14px; color: #e2e8f0;
+  .slide-byline {{ color: var(--slate); font-size: 20px; white-space: nowrap; }}
+  .slide-canvas {{ flex: 1; min-height: 0; display: flex; align-items: center; padding: 22px 0 28px; }}
+  .slide-canvas svg {{ display: block; width: 100%; height: auto; max-height: 100%; }}
+
+  .stage-foot {{
+    margin-top: auto; display: flex; justify-content: space-between; align-items: stretch; gap: 32px;
+    border-top: 1px solid var(--hairline);
   }}
-  .takeaway-label {{ font-weight: 800; color: var(--indigo); margin-right: 6px; }}
-  .chapter-strip {{ display: flex; flex-wrap: wrap; gap: 8px; }}
-  .chapter-pill {{
-    padding: 4px 10px; border-radius: 8px; font-size: 12px; font-weight: 600;
-    background: #131e36; color: #94a3b8; border: 1px solid #24324d;
+  .chapters {{ list-style: none; display: flex; gap: 40px; min-width: 0; overflow: hidden; }}
+  .chapter {{
+    flex: 0 1 auto; min-width: 0; padding: 16px 0 22px; font-size: 20px; color: var(--slate);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }}
-  .chapter-active {{ background: #1e2d52; color: #f8fafc; border-color: var(--indigo); }}
-  .email-compose {{ display: flex; flex-direction: column; gap: 12px; flex: 1; }}
-  .email-field {{
-    background: var(--panel-alt); border: 1px solid #22304a; border-radius: 10px;
-    padding: 10px 14px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  .chapter-no {{ margin-right: 8px; font-variant-numeric: tabular-nums; }}
+  .chapter-active {{ color: var(--obsidian); font-weight: 700; box-shadow: inset 0 -3px 0 var(--obsidian); }}
+  .shield {{ align-self: center; display: flex; align-items: center; gap: 10px; font-size: 19px; color: var(--slate); white-space: nowrap; }}
+  .shield-mark {{ width: 10px; height: 10px; background: var(--emerald); }}
+  .shield-alert {{ color: var(--vermilion-ink); font-weight: 700; }}
+  .shield-alert .shield-mark {{ background: var(--vermilion); }}
+
+  /* Right field: outgoing dispatch */
+  .dispatch {{
+    background: var(--ulm); color: var(--ink-light);
+    display: flex; flex-direction: column; min-width: 0; min-height: 100vh;
+    scrollbar-color: var(--ulm-rule) var(--ulm);
   }}
-  .field-label {{ font-size: 12px; font-weight: 800; color: var(--muted); min-width: 62px; text-transform: uppercase; }}
-  .email-pill {{
-    padding: 4px 10px; border-radius: 999px; font-size: 13px; font-weight: 700;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  .dispatch-body {{ flex: 1; min-height: 0; overflow: hidden; padding: 44px 48px 32px; display: flex; flex-direction: column; }}
+  .dispatch-head {{
+    display: flex; align-items: center; justify-content: space-between; gap: 20px;
+    padding-bottom: 22px; border-bottom: 1px solid var(--ulm-rule);
   }}
-  .email-to {{ background: rgba(56, 189, 248, 0.18); color: #e0f2fe; border: 1px solid rgba(56, 189, 248, 0.5); }}
-  .email-cc {{ background: rgba(167, 139, 250, 0.18); color: #ede9fe; border: 1px solid rgba(167, 139, 250, 0.5); }}
-  .subject-text {{ font-size: 16px; font-weight: 700; color: #f8fafc; }}
-  .email-section {{
-    background: var(--panel-alt); border: 1px solid #22304a; border-radius: 12px;
-    padding: 14px 16px; display: flex; flex-direction: column; gap: 8px;
+  .dispatch-title {{
+    font-family: var(--font-display); font-weight: 700; font-size: 36px; line-height: 1.05;
+    letter-spacing: -0.025em;
   }}
-  .email-section h3 {{ font-size: 12px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }}
-  .email-bullets {{ padding-left: 20px; display: flex; flex-direction: column; gap: 6px; font-size: 14px; color: #e2e8f0; }}
-  .action-row {{
-    display: flex; align-items: baseline; gap: 8px; padding: 6px 10px;
-    border-radius: 8px; background: rgba(15, 23, 42, 0.7); border: 1px solid #1e293b; font-size: 13px;
+  .status-tag {{
+    border: 1px solid rgba(242, 244, 240, 0.55); border-radius: 2px;
+    padding: 4px 12px 5px; font-size: 19px; white-space: nowrap;
   }}
-  .action-owner {{ font-weight: 800; color: var(--cyan); white-space: nowrap; }}
-  .action-task {{ color: #e2e8f0; flex: 1; }}
-  .action-due {{ font-size: 12px; font-weight: 700; color: var(--amber); white-space: nowrap; }}
-  .approval-banner {{
-    border-radius: 16px; padding: 18px 20px; display: flex; flex-direction: column; gap: 10px;
-    border: 2px solid transparent;
+  .ledger {{ display: grid; grid-template-columns: 112px 1fr; }}
+  .ledger dt, .ledger dd {{ padding: 15px 0; border-bottom: 1px solid var(--ulm-rule); }}
+  .ledger dt {{ color: var(--ice); font-size: 20px; padding-top: 18px; }}
+  .ledger dd {{ display: flex; flex-direction: column; gap: 4px; min-width: 0; }}
+  .addr {{ font-size: 21px; overflow-wrap: anywhere; }}
+  .subject {{ font-size: 23px; font-weight: 700; line-height: 1.3; }}
+  .ledger-empty {{ color: var(--ice); font-size: 20px; }}
+  .summary {{ list-style: none; margin-top: 24px; display: flex; flex-direction: column; gap: 14px; }}
+  .summary li {{
+    position: relative; padding-left: 24px; font-size: 22px; line-height: 1.4;
+    display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
   }}
-  .banner-awaiting {{
-    background: linear-gradient(135deg, #451a03 0%, #78350f 100%);
-    border-color: var(--amber);
-    box-shadow: 0 0 28px rgba(251, 191, 36, 0.25);
+  .summary li::before {{
+    content: ""; position: absolute; left: 0; top: 0.62em; width: 8px; height: 8px; background: var(--ice);
   }}
-  .banner-approved {{
-    background: linear-gradient(135deg, #064e3b 0%, #065f46 100%);
-    border-color: var(--emerald);
+  .summary li.ledger-empty {{ padding-left: 0; }}
+  .summary li.ledger-empty::before {{ content: none; }}
+  .who {{ font-weight: 700; }}
+  .actions {{ list-style: none; margin-top: 22px; border-top: 1px solid var(--ulm-rule); }}
+  .action {{
+    display: grid; grid-template-columns: auto 1fr auto; column-gap: 14px; align-items: baseline;
+    padding: 14px 0; border-bottom: 1px solid var(--ulm-rule); font-size: 20px; line-height: 1.38;
   }}
-  .banner-cancelled {{
-    background: linear-gradient(135deg, #4c0519 0%, #881337 100%);
-    border-color: var(--rose);
+  .action-task {{
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
   }}
-  .banner-idle {{
-    background: #111c33; border-color: #334155;
+  .action-due {{ color: var(--ice); font-size: 18px; white-space: nowrap; }}
+
+  /* Flush full-bleed interlock gate */
+  .gate {{ padding: 30px 48px 36px; display: flex; flex-direction: column; gap: 12px; }}
+  .gate-head {{
+    display: flex; align-items: center; gap: 14px;
+    font-family: var(--font-display); font-weight: 700; font-size: 32px; line-height: 1.12;
+    letter-spacing: -0.02em; color: #FFFFFF; text-wrap: balance;
   }}
-  .banner-kicker {{ font-size: 12px; font-weight: 900; letter-spacing: 0.09em; text-transform: uppercase; color: #fef3c7; }}
-  .banner-message {{ font-size: 20px; font-weight: 800; color: #ffffff; }}
-  .approval-hints {{ display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }}
-  .hint-btn {{
-    padding: 6px 12px; border-radius: 8px; font-size: 13px; font-weight: 700;
+  .gate-text {{ font-size: 21px; line-height: 1.4; }}
+  .gate-icon {{ width: 30px; height: 30px; flex: none; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: square; }}
+  .gate-armed {{ background: var(--ulm-deep); border-top: 1px solid var(--ulm-rule); }}
+  .gate-armed .gate-head {{ font-size: 26px; color: var(--ink-light); }}
+  .gate-armed .gate-text {{ color: var(--ice); }}
+  .gate-awaiting {{ background: var(--vermilion); }}
+  .gate-recipients {{ font-size: 20px; font-weight: 700; color: #FFFFFF; line-height: 1.45; }}
+  .gate-recipients .mono {{ font-weight: 700; }}
+  .gate-approved {{ background: var(--emerald); }}
+  .gate-approved .gate-text {{ color: #FFFFFF; }}
+  .gate-cancelled {{ background: var(--crimson-muted); }}
+  .gate-cancelled .gate-text {{ color: #E9D5D7; }}
+  .cues {{ display: flex; flex-wrap: wrap; gap: 12px; margin-top: 8px; }}
+  .cue {{
+    padding: 9px 16px 10px; border: 1px solid rgba(255, 255, 255, 0.8); border-radius: 2px;
+    font-size: 20px; color: #FFFFFF; white-space: nowrap;
   }}
-  .hint-approve {{ background: rgba(52, 211, 153, 0.22); color: #d1fae5; border: 1px solid rgba(52, 211, 153, 0.6); }}
-  .hint-edit {{ background: rgba(251, 191, 36, 0.22); color: #fef3c7; border: 1px solid rgba(251, 191, 36, 0.6); }}
-  .hint-cancel {{ background: rgba(251, 113, 133, 0.22); color: #ffe4e6; border: 1px solid rgba(251, 113, 133, 0.6); }}
-  .muted {{ color: var(--muted); font-size: 14px; }}
+  .cue-primary {{ background: var(--ink-light); border-color: var(--ink-light); color: #8A2A12; font-weight: 700; }}
+
+  @media (prefers-reduced-motion: reduce) {{
+    *, *::before, *::after {{ animation: none !important; transition: none !important; scroll-behavior: auto !important; }}
+  }}
+  @media (max-width: 1100px) {{
+    body {{ background: var(--alabaster); }}
+    .projector-shell {{ grid-template-columns: 1fr; }}
+    .stage {{ padding: 28px 16px 0; }}
+    .dispatch-body, .gate {{ padding-left: 16px; padding-right: 16px; }}
+    .stage-head, .ref-head, .slide-head, .stage-foot, .tabs-row {{ flex-wrap: wrap; }}
+    .room-meta, .slide-byline {{ white-space: normal; }}
+  }}
 </style>
 </head>
 <body>
 <main class="projector-shell" data-mode="{esc(sess["mode"])}">
-  <header class="topbar">
-    <div class="topbar-left">
-      <span class="live-dot" aria-hidden="true"></span>
-      <h1 class="room-title">{esc(sess["room_name"] or "Omarchy Ambient Room Co-Pilot")}</h1>
-      <span class="badge badge-cyan">{esc(sess["mode"].upper())} VIEW</span>
-      {participant_pills}
-    </div>
-    <div class="topbar-right">
-      <span class="badge badge-slate">TURNS: {sess["turn_count"]}</span>
-      <span class="badge badge-cyan">PREFETCH HIT RATE: {hit_pct}%</span>
-      {shield_badge}
-    </div>
-  </header>
+  <div class="stage">
+    <header class="stage-head">
+      <h1 class="room-title">{esc(room_name)}</h1>
+      <p class="room-meta"><span>{esc(", ".join(participants))}</span><span class="turns">{turn_count} {"turn" if turn_count == 1 else "turns"}</span></p>
+    </header>
 
-  <section class="panel zone-reference" data-zone="reference">
-    <div class="zone-heading">
-      <span>Active Reference</span>
-      <span>Cached: {metrics.get("cached_count", 0)} · Avg {metrics.get("avg_fetched_ms", 0.0):.1f} ms</span>
-    </div>
-    {ref_html}
-    <div class="preload-section">
-      <div class="preload-label">Preloaded Ahead of Time</div>
-      <div class="preload-strip">{preload_pills_html}</div>
-    </div>
-  </section>
+    <section class="zone-reference" data-zone="reference" aria-label="Active reference">
+      {ref_html}
+      <div class="tabs-row">
+        <ul class="tabs" aria-label="Preloaded Ahead of Time">{tabs_html}</ul>
+        {tab_meta}
+      </div>
+    </section>
 
-  <section class="panel zone-slide" data-zone="concept-slide">
-    <div class="zone-heading">
-      <span>Live Concept Slide</span>
-      <span>Chapters Preserved: {len(self._slides)}</span>
-    </div>
-    {slide_html}
-  </section>
+    <section class="zone-slide" data-zone="concept-slide" aria-label="Live Concept Slide">
+      {f'<div class="slide-head"><h2 class="slide-title">{esc(slide_title)}</h2>{slide_byline}</div>' if slide_title else ""}
+      <div class="slide-canvas">{slide_svg}</div>
+    </section>
 
-  <section class="panel zone-email" data-zone="email-draft">
-    <div class="email-compose">
-      <div class="zone-heading">
-        <span>Live Email Draft Compose Card</span>
-        <span class="badge {status_badge_cls}">{esc(status.upper())}</span>
-      </div>
-      <div class="email-field">
-        <span class="field-label">To:</span>
-        {to_pills}
-      </div>
-      <div class="email-field">
-        <span class="field-label">Cc:</span>
-        {cc_pills}
-      </div>
-      <div class="email-field">
-        <span class="field-label">Subject:</span>
-        <span class="subject-text">{esc(draft["subject"] or "Meeting Follow-Up")}</span>
-      </div>
-      <div class="email-section">
-        <h3>Key Points</h3>
-        <ul class="email-bullets">{bullets_html}</ul>
-      </div>
-      <div class="email-section">
-        <h3>Action Items</h3>
-        {actions_html}
-      </div>
+    <footer class="stage-foot">
+      <ol class="chapters" aria-label="Chapters">{chapter_html}</ol>
+      {shield_html}
+    </footer>
+  </div>
+
+  <section class="dispatch" data-zone="email-draft" aria-label="Live Email Draft Compose Card">
+    <div class="dispatch-body">
+      <header class="dispatch-head">
+        <h2 class="dispatch-title">Outgoing dispatch</h2>
+        <span class="status-tag" data-status="{esc(status)}">{esc(status_names.get(status, status))}</span>
+      </header>
+      <dl class="ledger">
+        <dt>To</dt><dd>{to_html}</dd>
+        <dt>Cc</dt><dd>{cc_html}</dd>
+        <dt>Subject</dt><dd><span class="subject">{esc(draft["subject"] or "Meeting follow-up")}</span></dd>
+      </dl>
+      <ul class="summary" aria-label="Key points">{bullets_html}</ul>
+      {actions_block}
     </div>
 
-    <div class="{banner_cls}" data-testid="approval-banner" role="alert">
-      <div class="banner-kicker">{banner_kicker}</div>
-      <div class="banner-message">{banner_text}</div>
-      {banner_hints}
+    <div class="gate gate-{gate_state}" data-testid="approval-banner" data-gate="{gate_state}" role="alert"{approval_attr}>
+      {gate_inner}
     </div>
   </section>
 </main>

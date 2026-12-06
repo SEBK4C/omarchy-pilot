@@ -65,11 +65,16 @@ Panel {
   readonly property bool showHostInBar: root.setting("showHostInBar", true) !== false
   readonly property bool showPhaseInBar: root.setting("showPhaseInBar", true) !== false
 
-  readonly property color readyColor: "#22C55E"
-  readonly property color emeraldColor: "#10B981"
-  readonly property color cyanColor: "#7DCFFF"
-  readonly property color pauseColor: "#F59E0B"
-  readonly property color alertColor: "#EF4444"
+  // Calibrated Ulm instrument signals (strokes, fills, pips). Text set in a signal colour goes
+  // through tone(), which leans it toward the live theme foreground so it holds contrast on
+  // both dark and light Omarchy themes.
+  readonly property color readyColor: "#15805B"     // anodized emerald
+  readonly property color emeraldColor: "#15805B"   // anodized emerald
+  readonly property color cyanColor: "#3B74D4"      // steel cobalt
+  readonly property color pauseColor: "#C27803"     // signal ochre
+  readonly property color alertColor: "#D9411E"     // international signal vermilion
+  readonly property color wellColor: "#132238"      // cobalt-slate frame well
+  readonly property color inkColor: "#F2F4F0"       // alabaster ink on signal fills
 
   readonly property var frames: (hudState && hudState.frames) ? hudState.frames : []
   readonly property int frameCount: frames.length
@@ -209,43 +214,43 @@ Panel {
   }
 
   readonly property string heroBadgeText: {
-    if (paused) return "PAUSED"
-    if (credentialAlerts > 0) return "ALERT"
+    if (paused) return "Paused"
+    if (credentialAlerts > 0) return "Alert"
     if (activityBusy) {
-      if (activityStepIndex > 0 && activityStepTotal > 0) return "STEP " + activityStepIndex + "/" + activityStepTotal
-      return "LIVE"
+      if (activityStepIndex > 0 && activityStepTotal > 0) return "Step " + activityStepIndex + "/" + activityStepTotal
+      return "Live"
     }
-    if (activityLive && activityIsError) return "ERROR"
-    if (activityLive && activityIsDone) return "DONE"
-    if (stageHidden) return "STAGE OFF"
+    if (activityLive && activityIsError) return "Failed"
+    if (activityLive && activityIsDone) return "Done"
+    if (stageHidden) return "Stage off"
     return ""
   }
 
   readonly property string statusSummary: {
-    if (paused) return "PAUSED — HUMAN TAKEOVER"
-    if (credentialAlerts > 0) return "CREDENTIAL ALERT · " + credentialAlerts + " FLAGGED"
+    if (paused) return "Paused — you have control"
+    if (credentialAlerts > 0) return "Credential alert · " + credentialAlerts + " flagged"
     if (activityBusy) {
-      var ph = (activityPhaseLabel !== "" ? activityPhaseLabel : "ACTING").toUpperCase()
+      var ph = activityPhaseLabel !== "" ? activityPhaseLabel : "Acting"
       if (activityStepIndex > 0 && activityStepTotal > 0) ph += " · " + activityStepIndex + "/" + activityStepTotal
       if (activityElapsedText !== "") ph += " · " + activityElapsedText
       return ph
     }
     if (activityLive && activityIsError) {
-      return "ACTION FAILED" + (activityElapsedText !== "" ? (" · " + activityElapsedText) : "")
+      return "Action failed" + (activityElapsedText !== "" ? (" · " + activityElapsedText) : "")
     }
     if (activityLive && activityIsDone) {
-      return "ACTION COMPLETE" + (activityElapsedText !== "" ? (" · " + activityElapsedText) : "")
+      return "Action complete" + (activityElapsedText !== "" ? (" · " + activityElapsedText) : "")
     }
-    if (stageHidden) return "READY · STAGE HUD HIDDEN"
-    if (agents.length === 1) return "CONTROLLED BY " + String(agents[0].name || "AGENT").toUpperCase()
-    if (agents.length > 1) return agents.length + " AGENTS CONNECTED"
-    if (frameCount > 0) return "READY · " + frameCount + (frameCount === 1 ? " SCREENSHOT" : " SCREENSHOTS")
-    return "READY · IDLE"
+    if (stageHidden) return "Ready · Stage HUD hidden"
+    if (agents.length === 1) return "Controlled by " + String(agents[0].name || "agent")
+    if (agents.length > 1) return agents.length + " agents connected"
+    if (frameCount > 0) return "Ready · " + frameCount + (frameCount === 1 ? " screenshot" : " screenshots")
+    return "Ready"
   }
 
   readonly property string barLabelText: {
-    if (paused) return showHostInBar ? ("PAUSED · " + shortHost) : "Pilot · Paused"
-    if (credentialAlerts > 0) return showHostInBar ? ("ALERT · " + shortHost) : "Pilot · Alert"
+    if (paused) return showHostInBar ? ("Paused · " + shortHost) : "Pilot · Paused"
+    if (credentialAlerts > 0) return showHostInBar ? ("Alert · " + shortHost) : "Pilot · Alert"
     if (activityBusy && showPhaseInBar) {
       if (activityRouteLabel !== "" && activityRouteLabel.length <= 24) {
         var rt = activityRouteLabel
@@ -270,7 +275,7 @@ Panel {
 
   readonly property string barTooltipText: {
     var lines = ["Omarchy Pilot · " + displayHost]
-    if (paused) lines.push("Status: PAUSED (human takeover)")
+    if (paused) lines.push("Status: Paused (human takeover)")
     else if (credentialAlerts > 0) lines.push("Status: Credential alert (" + credentialAlerts + " flagged)")
     else if (agents.length > 0) {
       var names = []
@@ -314,6 +319,8 @@ Panel {
   }
 
   function alpha(c, a) { return Qt.rgba(c.r, c.g, c.b, a) }
+  function tone(c) { return Qt.tint(c, root.alpha(root.foreground, 0.38)) }
+  function pad2(n) { return n < 10 ? ("0" + n) : String(n) }
 
   function colorForPhase(phase) {
     var p = String(phase || "").toLowerCase()
@@ -672,74 +679,47 @@ Panel {
         scale: button.pressScale
         opacity: (root.stageHidden && !root.paused && !root.activityBusy && root.credentialAlerts === 0) ? 0.78 : 1.0
 
-        // Geometric status dot with pulsing halo and orbiting satellite while acting
+        // Status pip inside viewfinder registration brackets. While an agent acts, the
+        // brackets close in on the pip and release (a focus hunt), so "live" reads in the bar
+        // without colour alone.
         Item {
+          id: barMark
           width: Style.space(14)
           height: Style.space(14)
           anchors.verticalCenter: parent.verticalCenter
 
-          Rectangle {
-            visible: !root.activityBusy
-            anchors.centerIn: parent
-            width: Style.space(12)
-            height: Style.space(12)
-            radius: width / 2
-            color: root.alpha(root.statusColor, (root.paused || root.agents.length > 0 || root.credentialAlerts > 0) ? 0.28 : 0.16)
-          }
+          property real hunt: 0.0
+          readonly property real inset: Math.round(hunt * Style.space(2))
+          readonly property real arm: Style.space(4)
+          readonly property color markColor: root.activityBusy || root.paused || root.credentialAlerts > 0
+            ? root.statusColor
+            : root.alpha(root.barForeground, 0.55)
 
-          Rectangle {
-            id: barPulseHalo
-            visible: root.activityBusy
-            anchors.centerIn: parent
-            width: Style.space(12)
-            height: Style.space(12)
-            radius: width / 2
-            color: root.statusColor
-            opacity: 0.28
-
-            SequentialAnimation {
-              running: root.activityBusy && !Style.reduceMotion
-              loops: Animation.Infinite
-              ParallelAnimation {
-                NumberAnimation { target: barPulseHalo; property: "scale"; from: 0.92; to: 1.28; duration: Style.duration(650); easing.type: Easing.InOutSine }
-                NumberAnimation { target: barPulseHalo; property: "opacity"; from: 0.36; to: 0.12; duration: Style.duration(650); easing.type: Easing.InOutSine }
-              }
-              ParallelAnimation {
-                NumberAnimation { target: barPulseHalo; property: "scale"; from: 1.28; to: 0.92; duration: Style.duration(650); easing.type: Easing.InOutSine }
-                NumberAnimation { target: barPulseHalo; property: "opacity"; from: 0.12; to: 0.36; duration: Style.duration(650); easing.type: Easing.InOutSine }
-              }
-            }
+          SequentialAnimation on hunt {
+            running: root.activityBusy && !Style.reduceMotion
+            loops: Animation.Infinite
+            NumberAnimation { from: 0.0; to: 1.0; duration: Style.duration(520); easing.type: Easing.OutCubic }
+            NumberAnimation { from: 1.0; to: 0.0; duration: Style.duration(520); easing.type: Easing.InOutSine }
           }
 
           Item {
-            id: barOrbit
-            visible: root.activityBusy
             anchors.fill: parent
-            transformOrigin: Item.Center
-
-            Rectangle {
-              x: (parent.width - width) / 2
-              y: 0
-              width: Style.space(3)
-              height: Style.space(3)
-              radius: width / 2
-              color: root.statusColor
-            }
-
-            RotationAnimation on rotation {
-              from: 0
-              to: 360
-              duration: Style.duration(1000)
-              loops: Animation.Infinite
-              running: root.activityBusy && !Style.reduceMotion
-            }
+            anchors.margins: barMark.inset
+            Rectangle { x: 0; y: 0; width: barMark.arm; height: 1; color: barMark.markColor }
+            Rectangle { x: 0; y: 0; width: 1; height: barMark.arm; color: barMark.markColor }
+            Rectangle { x: parent.width - barMark.arm; y: 0; width: barMark.arm; height: 1; color: barMark.markColor }
+            Rectangle { x: parent.width - 1; y: 0; width: 1; height: barMark.arm; color: barMark.markColor }
+            Rectangle { x: 0; y: parent.height - 1; width: barMark.arm; height: 1; color: barMark.markColor }
+            Rectangle { x: 0; y: parent.height - barMark.arm; width: 1; height: barMark.arm; color: barMark.markColor }
+            Rectangle { x: parent.width - barMark.arm; y: parent.height - 1; width: barMark.arm; height: 1; color: barMark.markColor }
+            Rectangle { x: parent.width - 1; y: parent.height - barMark.arm; width: 1; height: barMark.arm; color: barMark.markColor }
           }
 
           Rectangle {
             anchors.centerIn: parent
-            width: Style.space(7)
-            height: Style.space(7)
-            radius: width / 2
+            width: Style.space(6)
+            height: Style.space(6)
+            radius: 1
             color: root.statusColor
             Behavior on color { ColorAnimation { duration: Style.duration(160) } }
           }
@@ -754,9 +734,9 @@ Panel {
           maximumLineCount: 1
           elide: Text.ElideRight
           color: root.paused
-            ? root.pauseColor
+            ? root.tone(root.pauseColor)
             : (root.credentialAlerts > 0
-              ? root.alertColor
+              ? root.tone(root.alertColor)
               : (root.stageHidden && !root.activityBusy ? Qt.darker(root.barForeground, 1.28) : root.barForeground))
           font.family: root.fontFamily
           font.pixelSize: Style.font.bodySmall
@@ -851,55 +831,46 @@ Panel {
                 width: implicitWidth
                 height: implicitHeight
 
-                Rectangle {
-                  id: heroRing
-                  anchors.centerIn: parent
-                  width: Style.space(24)
-                  height: Style.space(24)
-                  radius: width / 2
-                  color: root.alpha(root.statusColor, root.activityBusy ? 0.22 : 0.16)
-                  border.color: root.statusColor
-                  border.width: 2
+                Item {
+                  id: heroMark
+                  anchors.fill: parent
+                  property real hunt: 0.0
+                  readonly property real inset: Math.round(hunt * Style.space(3))
+                  readonly property real arm: Style.space(7)
 
-                  SequentialAnimation {
+                  SequentialAnimation on hunt {
                     running: root.activityBusy && root.opened && !Style.reduceMotion
                     loops: Animation.Infinite
-                    NumberAnimation { target: heroRing; property: "scale"; from: 0.94; to: 1.08; duration: Style.duration(700); easing.type: Easing.InOutSine }
-                    NumberAnimation { target: heroRing; property: "scale"; from: 1.08; to: 0.94; duration: Style.duration(700); easing.type: Easing.InOutSine }
+                    NumberAnimation { from: 0.0; to: 1.0; duration: Style.duration(560); easing.type: Easing.OutCubic }
+                    NumberAnimation { from: 1.0; to: 0.0; duration: Style.duration(560); easing.type: Easing.InOutSine }
                   }
-                }
-
-                Item {
-                  visible: root.activityBusy
-                  anchors.centerIn: parent
-                  width: Style.space(28)
-                  height: Style.space(28)
-                  transformOrigin: Item.Center
 
                   Rectangle {
-                    x: (parent.width - width) / 2
-                    y: 0
-                    width: Style.space(4)
-                    height: Style.space(4)
-                    radius: width / 2
+                    anchors.fill: parent
+                    anchors.margins: Style.space(3)
+                    color: root.alpha(root.statusColor, root.activityBusy ? 0.16 : 0.10)
+                  }
+
+                  Item {
+                    anchors.fill: parent
+                    anchors.margins: heroMark.inset
+                    Rectangle { x: 0; y: 0; width: heroMark.arm; height: 2; color: root.statusColor }
+                    Rectangle { x: 0; y: 0; width: 2; height: heroMark.arm; color: root.statusColor }
+                    Rectangle { x: parent.width - heroMark.arm; y: 0; width: heroMark.arm; height: 2; color: root.statusColor }
+                    Rectangle { x: parent.width - 2; y: 0; width: 2; height: heroMark.arm; color: root.statusColor }
+                    Rectangle { x: 0; y: parent.height - 2; width: heroMark.arm; height: 2; color: root.statusColor }
+                    Rectangle { x: 0; y: parent.height - heroMark.arm; width: 2; height: heroMark.arm; color: root.statusColor }
+                    Rectangle { x: parent.width - heroMark.arm; y: parent.height - 2; width: heroMark.arm; height: 2; color: root.statusColor }
+                    Rectangle { x: parent.width - 2; y: parent.height - heroMark.arm; width: 2; height: heroMark.arm; color: root.statusColor }
+                  }
+
+                  Rectangle {
+                    anchors.centerIn: parent
+                    width: Style.space(8)
+                    height: Style.space(8)
+                    radius: 1
                     color: root.statusColor
                   }
-
-                  RotationAnimation on rotation {
-                    from: 0
-                    to: 360
-                    duration: Style.duration(1100)
-                    loops: Animation.Infinite
-                    running: root.activityBusy && root.opened && !Style.reduceMotion
-                  }
-                }
-
-                Rectangle {
-                  anchors.centerIn: parent
-                  width: Style.space(8)
-                  height: Style.space(8)
-                  radius: width / 2
-                  color: root.statusColor
                 }
               }
             }
@@ -910,7 +881,7 @@ Panel {
                 iconText: root.paused ? "󰐊" : "󰏤"
                 bordered: true
                 selected: root.paused
-                foreground: root.paused ? root.pauseColor : root.foreground
+                foreground: root.paused ? root.tone(root.pauseColor) : root.foreground
                 accent: root.paused ? root.pauseColor : root.accent
                 fontFamily: root.fontFamily
                 fontSize: Style.font.bodySmall
@@ -928,11 +899,11 @@ Panel {
             spacing: Style.space(6)
 
             Button {
-              text: root.stageHidden ? "Stage HUD: Hidden" : "Stage HUD: On"
+              text: root.stageHidden ? "Show Stage HUD" : "Hide Stage HUD"
               iconText: root.stageHidden ? "󰈉" : "󰈈"
               bordered: true
               selected: root.stageHidden
-              foreground: root.stageHidden ? root.pauseColor : root.foreground
+              foreground: root.stageHidden ? root.tone(root.pauseColor) : root.foreground
               accent: root.stageHidden ? root.pauseColor : root.accent
               fontFamily: root.fontFamily
               fontSize: Style.font.bodySmall
@@ -941,7 +912,7 @@ Panel {
             }
 
             Button {
-              text: "Clear"
+              text: "Clear annotations"
               iconText: "󰅖"
               bordered: true
               opacity: root.hasOverlays ? 1.0 : 0.55
@@ -980,7 +951,7 @@ Panel {
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
               anchors.margins: Style.space(10)
-              text: "Desktop frozen — all screenshots and clicks are blocked until you click Resume or press Super+Shift+Esc."
+              text: "Desktop frozen. Agents cannot take screenshots or click until you press Resume or Super+Shift+Esc."
               color: root.foreground
               font.family: root.fontFamily
               font.pixelSize: Style.font.bodySmall
@@ -1078,7 +1049,7 @@ Panel {
                 id: activityHeader
                 anchors.left: parent.left
                 anchors.verticalCenter: parent.verticalCenter
-                text: "LIVE ACTIVITY"
+                text: "Live activity"
                 foreground: root.foreground
                 fontFamily: root.fontFamily
               }
@@ -1095,17 +1066,18 @@ Panel {
                       parts.push(root.activityStepIndex + "/" + root.activityStepTotal)
                     }
                     if (root.activityElapsedText !== "") parts.push(root.activityElapsedText)
-                    return parts.length > 0 ? parts.join(" · ") : (root.activityBusy ? "ACTIVE" : "READY")
+                    return parts.length > 0 ? parts.join(" · ") : (root.activityBusy ? "Active" : "Ready")
                   }
                   if (root.activityDoneOrError) {
-                    return "LAST RUN" + (root.activityElapsedText !== "" ? (" · " + root.activityElapsedText) : "")
+                    return "Last run" + (root.activityElapsedText !== "" ? (" · " + root.activityElapsedText) : "")
                   }
-                  return "IDLE"
+                  return "Idle"
                 }
-                color: root.activityLive ? root.activityColor : root.dim
+                color: root.activityLive ? root.tone(root.activityColor) : root.dim
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
                 font.bold: true
+                font.features: { "tnum": 1 }
               }
             }
 
@@ -1145,9 +1117,9 @@ Panel {
                     spacing: Style.space(8)
 
                     Rectangle {
-                      width: Style.space(7)
-                      height: Style.space(7)
-                      radius: width / 2
+                      width: Style.space(6)
+                      height: Style.space(6)
+                      radius: 1
                       color: root.stageHidden ? root.dim : root.readyColor
                       anchors.verticalCenter: parent.verticalCenter
                     }
@@ -1155,7 +1127,7 @@ Panel {
                     Text {
                       textFormat: Text.PlainText
                       width: Math.max(0, parent.width - Style.space(15))
-                      text: "Idle — ready for next command"
+                      text: "Ready for the next command"
                       color: root.dim
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.bodySmall
@@ -1170,8 +1142,8 @@ Panel {
                     textFormat: Text.PlainText
                     anchors.right: parent.right
                     anchors.verticalCenter: parent.verticalCenter
-                    text: root.activityIsError ? "✕ Last failed" : "✓ Completed"
-                    color: root.activityIsError ? root.alertColor : root.emeraldColor
+                    text: root.activityIsError ? "✕ Last run failed" : "✓ Last run completed"
+                    color: root.tone(root.activityIsError ? root.alertColor : root.emeraldColor)
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.caption
                     font.bold: true
@@ -1203,7 +1175,7 @@ Panel {
                         textFormat: Text.PlainText
                         anchors.centerIn: parent
                         text: "✓"
-                        color: root.emeraldColor
+                        color: root.tone(root.emeraldColor)
                         font.family: root.fontFamily
                         font.pixelSize: Style.font.bodySmall
                         font.bold: true
@@ -1214,7 +1186,7 @@ Panel {
                         textFormat: Text.PlainText
                         anchors.centerIn: parent
                         text: "✕"
-                        color: root.alertColor
+                        color: root.tone(root.alertColor)
                         font.family: root.fontFamily
                         font.pixelSize: Style.font.bodySmall
                         font.bold: true
@@ -1224,16 +1196,16 @@ Panel {
                         id: cardPulseDot
                         visible: root.activityBusy || (!root.activityIsDone && !root.activityIsError)
                         anchors.centerIn: parent
-                        width: Style.space(8)
-                        height: Style.space(8)
-                        radius: width / 2
+                        width: Style.space(7)
+                        height: Style.space(7)
+                        radius: 1
                         color: root.activityColor
 
                         SequentialAnimation {
                           running: root.activityBusy && root.opened && !Style.reduceMotion
                           loops: Animation.Infinite
-                          NumberAnimation { target: cardPulseDot; property: "scale"; from: 0.88; to: 1.25; duration: Style.duration(550); easing.type: Easing.InOutSine }
-                          NumberAnimation { target: cardPulseDot; property: "scale"; from: 1.25; to: 0.88; duration: Style.duration(550); easing.type: Easing.InOutSine }
+                          NumberAnimation { target: cardPulseDot; property: "opacity"; from: 1.0; to: 0.45; duration: Style.duration(550); easing.type: Easing.InOutSine }
+                          NumberAnimation { target: cardPulseDot; property: "opacity"; from: 0.45; to: 1.0; duration: Style.duration(550); easing.type: Easing.InOutSine }
                         }
                       }
                     }
@@ -1248,10 +1220,11 @@ Panel {
                         }
                         return ph
                       }
-                      color: root.activityColor
+                      color: root.tone(root.activityColor)
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.body
                       font.bold: true
+                      font.features: { "tnum": 1 }
                       elide: Text.ElideRight
                       anchors.verticalCenter: parent.verticalCenter
                     }
@@ -1294,6 +1267,7 @@ Panel {
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.caption
                       font.bold: true
+                      font.features: { "tnum": 1 }
                       anchors.verticalCenter: parent.verticalCenter
                     }
                   }
@@ -1411,11 +1385,12 @@ Panel {
                         id: confChipText
                         textFormat: Text.PlainText
                         anchors.centerIn: parent
-                        text: "Conf " + root.activityConfidenceText
+                        text: root.activityConfidenceText + " confidence"
                         color: root.foreground
                         font.family: root.fontFamily
                         font.pixelSize: Style.font.caption
                         font.bold: true
+                        font.features: { "tnum": 1 }
                       }
                     }
 
@@ -1431,11 +1406,12 @@ Panel {
                         id: latChipText
                         textFormat: Text.PlainText
                         anchors.centerIn: parent
-                        text: root.activityLatencyMs + "ms"
+                        text: root.activityLatencyMs + " ms"
                         color: root.dim
                         font.family: root.fontFamily
                         font.pixelSize: Style.font.caption
                         font.bold: true
+                        font.features: { "tnum": 1 }
                       }
                     }
                   }
@@ -1445,8 +1421,8 @@ Panel {
                     id: progressTrack
                     visible: root.activityLive && (root.activityHasDeterminateProgress || root.activityIndeterminate || root.activityDoneOrError)
                     width: parent.width
-                    height: Style.space(4)
-                    radius: height / 2
+                    height: Style.space(3)
+                    radius: 0
                     color: root.alpha(root.foreground, 0.12)
                     clip: true
 
@@ -1591,7 +1567,7 @@ Panel {
                             textFormat: Text.PlainText
                             anchors.centerIn: parent
                             text: "✓"
-                            color: root.emeraldColor
+                            color: root.tone(root.emeraldColor)
                             font.family: root.fontFamily
                             font.pixelSize: Style.font.caption
                             font.bold: true
@@ -1602,7 +1578,7 @@ Panel {
                             textFormat: Text.PlainText
                             anchors.centerIn: parent
                             text: "✕"
-                            color: root.alertColor
+                            color: root.tone(root.alertColor)
                             font.family: root.fontFamily
                             font.pixelSize: Style.font.caption
                             font.bold: true
@@ -1623,16 +1599,16 @@ Panel {
                             id: stepActiveDot
                             visible: stepRow.isActive
                             anchors.centerIn: parent
-                            width: Style.space(7)
-                            height: Style.space(7)
-                            radius: width / 2
+                            width: Style.space(6)
+                            height: Style.space(6)
+                            radius: 1
                             color: root.cyanColor
 
                             SequentialAnimation {
                               running: stepRow.isActive && root.opened && !Style.reduceMotion
                               loops: Animation.Infinite
-                              NumberAnimation { target: stepActiveDot; property: "scale"; from: 0.85; to: 1.3; duration: Style.duration(520); easing.type: Easing.InOutSine }
-                              NumberAnimation { target: stepActiveDot; property: "scale"; from: 1.3; to: 0.85; duration: Style.duration(520); easing.type: Easing.InOutSine }
+                              NumberAnimation { target: stepActiveDot; property: "opacity"; from: 1.0; to: 0.4; duration: Style.duration(520); easing.type: Easing.InOutSine }
+                              NumberAnimation { target: stepActiveDot; property: "opacity"; from: 0.4; to: 1.0; duration: Style.duration(520); easing.type: Easing.InOutSine }
                             }
                           }
                         }
@@ -1652,7 +1628,7 @@ Panel {
                             width: parent.width
                             text: stepRow.stepLabel
                             color: stepRow.isError
-                              ? root.alertColor
+                              ? root.tone(root.alertColor)
                               : (stepRow.isActive || stepRow.isDone ? root.foreground : root.dim)
                             font.family: root.fontFamily
                             font.pixelSize: Style.font.bodySmall
@@ -1681,9 +1657,10 @@ Panel {
                           anchors.right: parent.right
                           anchors.top: parent.top
                           text: stepRow.stepMetrics
-                          color: stepRow.isError ? root.alertColor : (stepRow.isActive ? root.cyanColor : root.dim)
+                          color: stepRow.isError ? root.tone(root.alertColor) : (stepRow.isActive ? root.tone(root.cyanColor) : root.dim)
                           font.family: root.fontFamily
                           font.pixelSize: Style.font.caption
+                          font.features: { "tnum": 1 }
                         }
                       }
                     }
@@ -1703,7 +1680,7 @@ Panel {
             spacing: Style.space(8)
 
             PanelSectionHeader {
-              text: "CONNECTED AGENTS (" + root.agents.length + ")"
+              text: "Connected agents (" + root.agents.length + ")"
               foreground: root.foreground
               fontFamily: root.fontFamily
             }
@@ -1730,7 +1707,7 @@ Panel {
                 BorderSurface {
                   id: agentCard
                   required property var modelData
-                  readonly property color agentCol: String(modelData.color || "#3B82F6")
+                  readonly property color agentCol: String(modelData.color || "#3B74D4")
                   readonly property bool recentlyActive: Number(modelData.last_action_ms || 0) > 0
                     && (root.nowMs - Number(modelData.last_action_ms)) < 4000
                   width: parent.width
@@ -1756,9 +1733,9 @@ Panel {
                       spacing: Style.space(8)
 
                       Rectangle {
-                        width: Style.space(8)
-                        height: Style.space(8)
-                        radius: width / 2
+                        width: Style.space(7)
+                        height: Style.space(7)
+                        radius: 1
                         color: agentCard.agentCol
                         anchors.verticalCenter: parent.verticalCenter
                       }
@@ -1791,7 +1768,7 @@ Panel {
                       anchors.right: parent.right
                       anchors.verticalCenter: parent.verticalCenter
                       text: agentCard.recentlyActive ? "acting" : "connected"
-                      color: agentCard.recentlyActive ? agentCard.agentCol : root.dim
+                      color: agentCard.recentlyActive ? root.tone(agentCard.agentCol) : root.dim
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.caption
                       font.bold: agentCard.recentlyActive
@@ -1819,7 +1796,7 @@ Panel {
                 id: shotsHeader
                 anchors.left: parent.left
                 anchors.verticalCenter: parent.verticalCenter
-                text: "SCREENSHOTS & AUDIT"
+                text: "Screenshots and audit"
                 foreground: root.foreground
                 fontFamily: root.fontFamily
               }
@@ -1829,11 +1806,14 @@ Panel {
                 textFormat: Text.PlainText
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
-                text: root.frameCount > 0 ? ((root.activeIndex + 1) + " / " + root.frameCount) : "0"
+                text: root.frameCount > 0
+                  ? (root.pad2(root.activeIndex + 1) + " / " + root.pad2(root.frameCount))
+                  : "None yet"
                 color: root.dim
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
                 font.bold: true
+                font.features: { "tnum": 1 }
               }
             }
 
@@ -1859,7 +1839,7 @@ Panel {
                 width: parent.width
                 height: Math.round(width * 0.56)
                 radius: Style.cornerRadius
-                color: "#090c14"
+                color: root.wellColor
                 border.color: (root.activeFrame && root.activeFrame.credential_flagged)
                   ? root.alertColor
                   : root.alpha(root.foreground, 0.18)
@@ -1868,7 +1848,7 @@ Panel {
 
                 Image {
                   anchors.fill: parent
-                  anchors.margins: 2
+                  anchors.margins: 1
                   fillMode: Image.PreserveAspectFit
                   cache: false
                   asynchronous: true
@@ -1885,17 +1865,18 @@ Panel {
                   width: stepBadgeText.implicitWidth + Style.space(12)
                   height: stepBadgeText.implicitHeight + Style.space(6)
                   radius: Style.cornerRadius
-                  color: "#d90b0f19"
+                  color: root.alpha(root.wellColor, 0.9)
 
                   Text {
                     id: stepBadgeText
                     textFormat: Text.PlainText
                     anchors.centerIn: parent
-                    text: root.activeFrame ? ("#" + root.activeFrame.step_num) : ""
-                    color: "#f4f7fc"
+                    text: root.activeFrame ? ("Step " + root.activeFrame.step_num) : ""
+                    color: root.inkColor
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.caption
                     font.bold: true
+                    font.features: { "tnum": 1 }
                   }
                 }
 
@@ -1907,7 +1888,7 @@ Panel {
                   width: auditBadgeText.implicitWidth + Style.space(14)
                   height: auditBadgeText.implicitHeight + Style.space(6)
                   radius: Style.cornerRadius
-                  color: (root.activeFrame && root.activeFrame.credential_flagged) ? "#e6991b1b" : "#e6166534"
+                  color: (root.activeFrame && root.activeFrame.credential_flagged) ? root.alertColor : root.emeraldColor
 
                   Text {
                     id: auditBadgeText
@@ -1916,7 +1897,7 @@ Panel {
                     text: (root.activeFrame && root.activeFrame.credential_flagged)
                       ? "REDACTED · ROTATE"
                       : "AUDIT SAFE"
-                    color: "#ffffff"
+                    color: "#FFFFFF"
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.caption
                     font.bold: true
@@ -1953,6 +1934,7 @@ Panel {
                   color: root.dim
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.caption
+                  font.features: { "tnum": 1 }
                 }
               }
 
@@ -1967,9 +1949,9 @@ Panel {
                   anchors.verticalCenter: parent.verticalCenter
 
                   Rectangle {
-                    width: Style.space(7)
-                    height: Style.space(7)
-                    radius: width / 2
+                    width: Style.space(6)
+                    height: Style.space(6)
+                    radius: 1
                     color: (root.activeFrame && root.activeFrame.agent_color) ? String(root.activeFrame.agent_color) : root.accent
                     anchors.verticalCenter: parent.verticalCenter
                   }
@@ -1996,6 +1978,7 @@ Panel {
                   color: root.dim
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.caption
+                  font.features: { "tnum": 1 }
                   elide: Text.ElideRight
                   width: Math.max(0, parent.width - Style.space(100))
                 }
@@ -2020,7 +2003,7 @@ Panel {
                 spacing: Style.space(6)
 
                 Button {
-                  text: "Prev"
+                  text: "Previous"
                   iconText: "◀"
                   bordered: true
                   opacity: root.activeIndex > 0 ? 1.0 : 0.4
@@ -2066,7 +2049,7 @@ Panel {
             }
 
             PanelSectionHeader {
-              text: "HISTORY"
+              text: "History"
               foreground: root.foreground
               fontFamily: root.fontFamily
             }
@@ -2106,9 +2089,9 @@ Panel {
                       id: rowDot
                       anchors.left: parent.left
                       anchors.verticalCenter: parent.verticalCenter
-                      width: Style.space(7)
-                      height: Style.space(7)
-                      radius: width / 2
+                      width: Style.space(6)
+                      height: Style.space(6)
+                      radius: 1
                       color: (rowSurface.itemData && rowSurface.itemData.credential_flagged) ? root.alertColor : root.readyColor
                     }
 
@@ -2157,6 +2140,7 @@ Panel {
                       color: root.dim
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.caption
+                      font.features: { "tnum": 1 }
                     }
                   }
 

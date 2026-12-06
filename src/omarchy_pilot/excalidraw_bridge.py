@@ -52,34 +52,61 @@ _HERO_STOP_WORDS = set(
     "a an and are as at be by for from in is it of on or s that the this to was were with".split()
 )
 
-# Role / speaker palette (soft pastel fills + high-contrast strokes, Excalidraw native style)
-ROLE_STYLES: dict[str, dict[str, str]] = {
-    "claim":       {"bg": "#dbeafe", "stroke": "#1d4ed8", "text": "#0f172a"},  # crisp blue (Speaker / Guest claim)
-    "host":        {"bg": "#e0e7ff", "stroke": "#4338ca", "text": "#0f172a"},  # indigo (Host question / framing)
-    "evidence":    {"bg": "#dcfce7", "stroke": "#15803d", "text": "#052e16"},  # emerald (Verified fact / data)
-    "verified":    {"bg": "#bbf7d0", "stroke": "#15803d", "text": "#052e16"},  # vivid emerald (Wikipedia verified)
-    "stat":        {"bg": "#fef3c7", "stroke": "#b45309", "text": "#451a03"},  # warm amber (Key figure / metric)
-    "objection":   {"bg": "#fee2e2", "stroke": "#b91c1c", "text": "#450a0a"},  # coral red (Counterpoint / risk / myth)
-    "tension":     {"bg": "#ffe4e6", "stroke": "#be123c", "text": "#4c0519"},  # rose (Conflict / tradeoff)
-    "assumption":  {"bg": "#f3e8ff", "stroke": "#7e22ce", "text": "#3b0764"},  # violet dashed (Unstated premise)
-    "synthesis":   {"bg": "#fef08a", "stroke": "#a16207", "text": "#422006"},  # gold (Takeaway / resolution)
-    "mechanism":   {"bg": "#e0f2fe", "stroke": "#0369a1", "text": "#0c4a6e"},  # sky (How it works)
-    "question":    {"bg": "#f1f5f9", "stroke": "#475569", "text": "#0f172a"},  # slate (Open question)
-    "contrast":    {"bg": "#ede9fe", "stroke": "#6d28d9", "text": "#2e1065"},  # violet-indigo (Side B contrast in comparison_matrix)
+# Ulm / Swiss editorial plate: two inks (obsidian structure, optical cobalt) plus one tension
+# colour (signal vermilion), a mineral brass for figures and a single deep navy anchor for the
+# synthesis. `bg` is the card wash, `stroke` its 1px hairline, `datum` the 4px top datum bar
+# (None = open card without a bar), `text` the ink. Every pairing holds >= 4.5:1 text contrast.
+INK = "#13171d"            # obsidian ink
+INK_QUIET = "#55606e"      # graphite secondary (mono metadata)
+PLATE = "#f4f5f2"          # architectural alabaster slide plate
+PLATE_RULE = "#c5cbc2"     # frame + footer hairline
+HEADER_RULE = "#8e979f"    # razor graphite rule under the title
+COMPARE_RULE = "#a7aea6"   # dashed spine between comparison columns
+COBALT = "#1d54b5"         # optical cobalt
+VERMILION = "#c93b1b"      # signal vermilion
+BRASS = "#8f5b0a"          # bronze-ochre
+NAVY = "#132238"           # deep cobalt-slate anchor
+
+# Excalidraw native font families: 2 = Helvetica (editorial sans), 3 = Cascadia (mono index/meta).
+FONT_SANS = 2
+FONT_MONO = 3
+
+ROLE_STYLES: dict[str, dict[str, Any]] = {
+    # Neutral structure: framing, premises, open questions
+    "question":    {"bg": "#f7f8f5", "stroke": "#949ea8", "datum": None,      "text": INK},
+    "host":        {"bg": "#eaece8", "stroke": "#949ea8", "datum": INK,       "text": INK},
+    "mechanism":   {"bg": "#eaece8", "stroke": "#949ea8", "datum": "#2a3340", "text": INK},
+    "assumption":  {"bg": "#f7f8f5", "stroke": "#949ea8", "datum": None,      "text": INK},
+    # Optical cobalt: claims and what grounds them
+    "claim":       {"bg": "#dce4f2", "stroke": "#a7b8da", "datum": COBALT,    "text": INK},
+    "evidence":    {"bg": "#e6edf8", "stroke": "#b3c3e2", "datum": COBALT,    "text": INK},
+    "verified":    {"bg": "#e6edf8", "stroke": COBALT,    "datum": COBALT,    "text": INK},
+    "contrast":    {"bg": "#e9edf3", "stroke": "#a9b4c6", "datum": "#0e2f66", "text": INK},
+    # Signal vermilion: the counter-position
+    "objection":   {"bg": "#f6dfd8", "stroke": "#e0ae9f", "datum": VERMILION, "text": INK},
+    "tension":     {"bg": "#f6dfd8", "stroke": VERMILION, "datum": None,      "text": INK},
+    # Mineral brass: figures
+    "stat":        {"bg": "#f3ece0", "stroke": "#d5c29f", "datum": BRASS,     "text": INK},
+    # The one full-contrast anchor
+    "synthesis":   {"bg": NAVY,      "stroke": NAVY,      "datum": None,      "text": "#f2f4f0"},
 }
+_DOTTED_ROLES = ("assumption", "question")
+_DASHED_ROLES = ("tension",)
+_DATUM_H = 4.0
+_SANS_ADVANCE = 0.52  # Helvetica wrap budget: real mixed-case ~0.47em, caps-heavy names ~0.55em
 
 EDGE_STYLES: dict[str, dict[str, Any]] = {
-    "supports":    {"stroke": "#15803d", "style": "solid",  "width": 2.5},
-    "verifies":    {"stroke": "#15803d", "style": "solid",  "width": 2.5},
-    "causes":      {"stroke": "#1d4ed8", "style": "solid",  "width": 2.5},
-    "leads_to":    {"stroke": "#1d4ed8", "style": "solid",  "width": 2.5},
-    "contradicts": {"stroke": "#dc2626", "style": "dashed", "width": 3.0},
-    "risk":        {"stroke": "#dc2626", "style": "dashed", "width": 2.5},
-    "contrasts":   {"stroke": "#d97706", "style": "dashed", "width": 2.5},
-    "assumes":     {"stroke": "#7e22ce", "style": "dotted", "width": 2.0},
-    "synthesizes": {"stroke": "#a16207", "style": "solid",  "width": 3.0},
-    "questions":   {"stroke": "#475569", "style": "dotted", "width": 2.0},
-    "refines":     {"stroke": "#0369a1", "style": "solid",  "width": 2.0},
+    "supports":    {"stroke": COBALT,    "style": "solid",  "width": 2.0},
+    "verifies":    {"stroke": COBALT,    "style": "solid",  "width": 2.0},
+    "causes":      {"stroke": "#2a3340", "style": "solid",  "width": 2.0},
+    "leads_to":    {"stroke": "#2a3340", "style": "solid",  "width": 2.0},
+    "contradicts": {"stroke": VERMILION, "style": "dashed", "width": 2.5},
+    "risk":        {"stroke": VERMILION, "style": "dashed", "width": 2.5},
+    "contrasts":   {"stroke": "#5f6a78", "style": "dashed", "width": 2.0},
+    "assumes":     {"stroke": "#5f6a78", "style": "dotted", "width": 2.0},
+    "synthesizes": {"stroke": NAVY,      "style": "solid",  "width": 2.0},
+    "questions":   {"stroke": "#5f6a78", "style": "dotted", "width": 2.0},
+    "refines":     {"stroke": "#2a3340", "style": "solid",  "width": 1.5},
 }
 
 
@@ -396,29 +423,48 @@ def _route_arrow_points(
     return best
 
 
+def _balanced_wrap(text: str, width: int) -> list[str]:
+    """Wrap at `width`, then narrow the measure while the line count holds so no line is a widow."""
+    lines = textwrap.wrap(text, width=width)
+    if len(lines) < 2:
+        return lines
+    best = lines
+    for w in range(width - 1, max(8, width // 2) - 1, -1):
+        trial = textwrap.wrap(text, width=w)
+        if len(trial) != len(lines):
+            break
+        best = trial
+    return best
+
+
 def _fit_node_text(
     label: str,
     detail: str,
     box_w: float,
     box_h: float,
+    max_size: int = 16,
+    advance: float = 0.57,
 ) -> tuple[str, int, float, float]:
     """
     Zero-truncation adaptive node text fitter: wraps `label` and optional `detail` and selects
-    the largest readable font size (16 -> 14 -> 13 -> 12) whose wrapped text fits strictly inside
-    `(box_w - 20, box_h - 14)` WITHOUT silently chopping off words!
+    the largest readable font size (`max_size` down to 12) whose wrapped text fits strictly inside
+    `(box_w - 14, box_h - 10)` WITHOUT silently chopping off words! `advance` is the face's
+    average glyph width in em (0.57 suits the hand-drawn face, 0.52 caps-heavy Helvetica).
     """
     clean_label = " ".join((label or "").split()).strip()
     clean_detail = " ".join((detail or "").split()).strip()
 
-    for font_sz in (16, 15, 14, 13, 12):
-        max_chars = max(14, int((box_w - 24.0) / (font_sz * 0.56)))
-        l_lines = textwrap.wrap(clean_label, width=max_chars) or [clean_label]
+    for font_sz in (sz for sz in (22, 20, 18, 17, 16, 15, 14, 13, 12) if sz <= max(12, max_size)):
+        # Same advance as the width check below, so wrapping never overshoots its own test.
+        max_chars = max(14, int((box_w - 24.0) / (font_sz * advance)))
+        l_lines = _balanced_wrap(clean_label, max_chars) or [clean_label]
         all_lines = list(l_lines)
         if clean_detail:
-            d_lines = textwrap.wrap(f"— {clean_detail}", width=max(max_chars + 2, 18))
+            d_lines = _balanced_wrap(f"— {clean_detail}", max_chars)
             all_lines.extend(d_lines)
         txt = "\n".join(all_lines)
-        tw, th = _estimate_text_box(txt, font_sz)
+        _, th = _estimate_text_box(txt, font_sz)
+        tw = round(max(24.0, max(len(ln) for ln in all_lines) * font_sz * advance + 10.0), 1)
         if tw <= box_w - 14.0 and th <= box_h - 10.0:
             return txt, font_sz, tw, th
 
@@ -449,17 +495,17 @@ def _base_el(el_id: str, el_type: str, frame_id: str | None, idx: int, **extra: 
         "width": 100,
         "height": 60,
         "angle": 0,
-        "strokeColor": "#1e293b",
+        "strokeColor": INK,
         "backgroundColor": "transparent",
         "fillStyle": "solid",
-        "strokeWidth": 2,
+        "strokeWidth": 1,
         "strokeStyle": "solid",
-        "roughness": 1,
+        "roughness": 0,  # architectural drafting precision, never the hand-drawn wobble
         "opacity": 100,
         "groupIds": [],
         "frameId": frame_id,
         "index": order_index,
-        "roundness": {"type": 3},
+        "roundness": None,  # sharp plate corners
         "seed": _stable_seed(el_id),
         "version": 2,
         "versionNonce": _stable_seed(f"{el_id}:{now // 1000}"),
@@ -473,10 +519,59 @@ def _base_el(el_id: str, el_type: str, frame_id: str | None, idx: int, **extra: 
     return d
 
 
+def _text_el(
+    el_id: str, frame_id: str, idx: int, text: str, *, x: float, y: float, width: float, height: float,
+    font_size: float, family: int = FONT_SANS, color: str = INK, align: str = "left",
+    valign: str = "top", line_height: float = 1.2, container_id: str | None = None, **extra: Any,
+) -> dict[str, Any]:
+    return _base_el(
+        el_id, "text", frame_id, idx,
+        x=round(x, 1), y=round(y, 1), width=round(width, 1), height=round(height, 1),
+        text=text, originalText=text, fontSize=font_size, fontFamily=family,
+        textAlign=align, verticalAlign=valign, containerId=container_id,
+        lineHeight=line_height, autoResize=True, strokeColor=color, **extra,
+    )
+
+
+def _plate_el(
+    el_id: str, frame_id: str, idx: int, x: float, y: float, w: float, h: float, fill: str,
+    stroke: str = "transparent", **extra: Any,
+) -> dict[str, Any]:
+    """A crisp filled polygon (closed Excalidraw `line`) for plates, datum bars and rules.
+
+    Lines are decoration to the geometry verifier, so plates and datum bars never count as
+    content boxes in overlap, crossing or frame checks.
+    """
+    pts = [[0, 0], [round(w, 1), 0], [round(w, 1), round(h, 1)], [0, round(h, 1)], [0, 0]]
+    return _base_el(
+        el_id, "line", frame_id, idx,
+        x=round(x, 1), y=round(y, 1), width=round(w, 1), height=round(h, 1), points=pts,
+        polygon=True, backgroundColor=fill, strokeColor=stroke, strokeWidth=1, **extra,
+    )
+
+
+def _rule_el(el_id: str, frame_id: str, idx: int, x: float, y: float, w: float, color: str, **extra: Any) -> dict[str, Any]:
+    return _base_el(
+        el_id, "line", frame_id, idx, x=round(x, 1), y=round(y, 1), width=round(w, 1), height=0,
+        points=[[0, 0], [round(w, 1), 0]], strokeColor=color, strokeWidth=1, **extra,
+    )
+
+
+def _sans_w(text: str, font_size: float) -> float:
+    # Conservative Helvetica advance for mixed-case English (real average ~0.50em).
+    return max(len(ln) for ln in text.split("\n")) * font_size * 0.55
+
+
+def _mono_w(text: str, font_size: float) -> float:
+    # Cascadia advance is 1200/2048 em; round up for safety.
+    return max(len(ln) for ln in text.split("\n")) * font_size * 0.6
+
+
 def _estimate_text_box(text: str, font_size: int) -> tuple[float, float]:
     lines = text.split("\n") or [""]
     longest = max(len(ln) for ln in lines)
-    # Excalidraw hand-drawn Virgil (fontFamily 1) averages ~0.58 * font_size width per char
+    # Conservative routing/fit estimate (sized for the wider hand-drawn face, kept so slot and
+    # label geometry stay byte-stable); Helvetica (fontFamily 2) renders ~12% narrower.
     w = max(24.0, longest * font_size * 0.57 + 10.0)
     h = max(font_size * 1.25, len(lines) * font_size * 1.28)
     return round(w, 1), round(h, 1)
@@ -799,7 +894,7 @@ def _compile_slide_elements(
         seq += 1
         return seq
 
-    # 1. Native Excalidraw Frame (acts as a real Presentation Slide!)
+    # 1. Native Excalidraw Frame (acts as a real Presentation Slide!) + locked alabaster plate
     frame_name = f"Slide {spec.slide_num} · {spec.title[:48]}"
     elements.append(
         _base_el(
@@ -813,84 +908,45 @@ def _compile_slide_elements(
             height=SLIDE_H,
             name=frame_name,
             customData={"spec_edges_count": len(spec.edges)},
-            roundness=None,
-            strokeColor="#cbd5e1",
-            strokeWidth=2,
+            strokeColor=PLATE_RULE,
+            strokeWidth=1,
         )
     )
+    # Locked so clicks and drags pass through to the cards and to human drawings.
+    elements.append(
+        _plate_el(f"ag_plate_{spec.slide_id}", fid, next_seq(), ox, oy, SLIDE_W, SLIDE_H, PLATE,
+                  stroke=PLATE_RULE, locked=True, customData={"decoration": "plate"})
+    )
 
-    # 2. Slide Header Strip (Title + Subtitle / Topic Timestamp) — clear of top-left Excalidraw menu
+    # 2. Editorial header: display title, quiet mono timestamp on the title baseline, one rule.
+    title_fs = 25
     title_txt = _word_truncate(spec.title or f"Slide {spec.slide_num}", 56)
-    tw, th = _estimate_text_box(title_txt, 24)
-    elements.append(
-        _base_el(
-            f"ag_title_{spec.slide_id}",
-            "text",
-            fid,
-            next_seq(),
-            x=ox + SAFE_LEFT,
-            y=oy + 18.0,
-            width=min(tw, SLIDE_W - SAFE_LEFT * 2),
-            height=th,
-            text=title_txt,
-            originalText=title_txt,
-            fontSize=24,
-            fontFamily=1,
-            textAlign="left",
-            verticalAlign="top",
-            containerId=None,
-            lineHeight=1.2,
-            autoResize=True,
-            strokeColor="#0f172a",
-            roundness=None,
-        )
-    )
-
+    title_w = min(_sans_w(title_txt, title_fs) + 4.0, SAFE_RIGHT - SAFE_LEFT)
+    sub_fs = 12
+    sub_txt = ""
+    sub_w = 0.0
     if spec.subtitle:
-        sub_budget = int((SAFE_RIGHT - SAFE_LEFT - 10) / (14 * 0.57))
+        sub_budget = int((SAFE_RIGHT - SAFE_LEFT - 10) / (sub_fs * 0.6))
         sub_txt = _word_truncate(spec.subtitle, sub_budget)
-        sw, sh = _estimate_text_box(sub_txt, 14)
-        elements.append(
-            _base_el(
-                f"ag_sub_{spec.slide_id}",
-                "text",
-                fid,
-                next_seq(),
-                x=ox + SAFE_LEFT,
-                y=oy + 50.0,
-                width=min(sw, SLIDE_W - SAFE_LEFT * 2),
-                height=sh,
-                text=sub_txt,
-                originalText=sub_txt,
-                fontSize=14,
-                fontFamily=2,
-                textAlign="left",
-                verticalAlign="top",
-                containerId=None,
-                lineHeight=1.2,
-                autoResize=True,
-                strokeColor="#475569",
-                roundness=None,
-            )
-        )
-
-    # Subtle header divider line
+        sub_w = _mono_w(sub_txt, sub_fs) + 2.0
+    inline_sub = bool(sub_txt) and title_w + 28.0 + sub_w <= SAFE_RIGHT - SAFE_LEFT
+    title_y = oy + (26.0 if inline_sub or not sub_txt else 14.0)
     elements.append(
-        _base_el(
-            f"ag_div_{spec.slide_id}",
-            "line",
-            fid,
-            next_seq(),
-            x=ox + SAFE_LEFT,
-            y=oy + 74.0,
-            width=SLIDE_W - SAFE_LEFT * 2,
-            height=0,
-            points=[[0, 0], [SLIDE_W - SAFE_LEFT * 2, 0]],
-            strokeColor="#e2e8f0",
-            strokeWidth=1.5,
-            roughness=0,
-            roundness=None,
+        _text_el(f"ag_title_{spec.slide_id}", fid, next_seq(), title_txt,
+                 x=ox + SAFE_LEFT, y=title_y, width=title_w, height=title_fs * 1.2, font_size=title_fs)
+    )
+    if sub_txt:
+        # Excalidraw baselines: Helvetica sits 21.75px into a 25px/1.2 line, Cascadia 11.4px into 12px/1.2.
+        sub_y = title_y + 10.4 if inline_sub else title_y + 37.0
+        sub_x = ox + SAFE_RIGHT - sub_w if inline_sub else ox + SAFE_LEFT
+        elements.append(
+            _text_el(f"ag_sub_{spec.slide_id}", fid, next_seq(), sub_txt,
+                     x=sub_x, y=sub_y, width=sub_w, height=sub_fs * 1.2, font_size=sub_fs,
+                     family=FONT_MONO, color=INK_QUIET, align="right" if inline_sub else "left")
         )
+    elements.append(
+        _rule_el(f"ag_div_{spec.slide_id}", fid, next_seq(), ox + SAFE_LEFT, oy + 70.0,
+                 SAFE_RIGHT - SAFE_LEFT, HEADER_RULE)
     )
 
     # 3. Optional Hero Stat Card (for stat_spotlight archetype)
@@ -902,6 +958,7 @@ def _compile_slide_elements(
         hw = 276.0
         hh = 266.0
         hero_rect = (hx, hy, hw, hh)
+        hero_group = [f"ag_grp_{spec.slide_id}_hero"]
         hero_box = _base_el(
             f"ag_hero_{spec.slide_id}",
             "rectangle",
@@ -911,62 +968,37 @@ def _compile_slide_elements(
             y=hy,
             width=hw,
             height=hh,
-            backgroundColor="#fef3c7",
-            strokeColor="#d97706",
-            strokeWidth=3,
-            fillStyle="solid",
+            backgroundColor=ROLE_STYLES["stat"]["bg"],
+            strokeColor=ROLE_STYLES["stat"]["stroke"],
+            strokeWidth=1,
+            groupIds=hero_group,
         )
         elements.append(hero_box)
-        stat_txt = _word_truncate(spec.hero_stat, 22)
-        stat_fs = 36 if len(stat_txt) <= 10 else (28 if len(stat_txt) <= 15 else 24)
-        stw, sth = _estimate_text_box(stat_txt, stat_fs)
         elements.append(
-            _base_el(
-                f"ag_heroval_{spec.slide_id}",
-                "text",
-                fid,
-                next_seq(),
-                x=hx + max(14.0, (hw - min(stw, hw - 24)) * 0.5),
-                y=hy + 58.0,
-                width=min(stw, hw - 24.0),
-                height=sth,
-                text=stat_txt,
-                originalText=stat_txt,
-                fontSize=stat_fs,
-                fontFamily=1,
-                textAlign="center",
-                verticalAlign="middle",
-                containerId=None,
-                lineHeight=1.15,
-                autoResize=True,
-                strokeColor="#b45309",
-                roundness=None,
-            )
+            _plate_el(f"ag_herodatum_{spec.slide_id}", fid, next_seq(), hx, hy, hw, 6.0, BRASS,
+                      groupIds=hero_group, customData={"decoration": "datum", "datumFor": hero_box["id"]})
+        )
+        stat_txt = _word_truncate(spec.hero_stat, 22)
+        stat_fs = 56 if len(stat_txt) <= 7 else (44 if len(stat_txt) <= 10 else (32 if len(stat_txt) <= 15 else 26))
+        stw = min(_sans_w(stat_txt, stat_fs) + 8.0, hw - 32.0)
+        elements.append(
+            _text_el(f"ag_heroval_{spec.slide_id}", fid, next_seq(), stat_txt,
+                     x=hx + (hw - stw) * 0.5, y=hy + 64.0, width=stw, height=stat_fs * 1.15,
+                     font_size=stat_fs, color=BRASS, align="center", valign="middle",
+                     line_height=1.15, groupIds=hero_group)
+        )
+        # Hairline between the figure and what it measures.
+        elements.append(
+            _rule_el(f"ag_herorule_{spec.slide_id}", fid, next_seq(), hx + hw * 0.5 - 24.0,
+                     hy + 64.0 + stat_fs * 1.15 + 16.0, 48.0, BRASS, groupIds=hero_group)
         )
         if spec.hero_caption:
-            cap_txt, cap_fs, cw, ch = _fit_node_text(spec.hero_caption, "", hw - 24.0, 110.0)
+            cap_txt, cap_fs, cw, ch = _fit_node_text(spec.hero_caption, "", hw - 40.0, 96.0, 16, _SANS_ADVANCE)
+            cw = min(cw, hw - 32.0)
             elements.append(
-                _base_el(
-                    f"ag_herocap_{spec.slide_id}",
-                    "text",
-                    fid,
-                    next_seq(),
-                    x=hx + max(14.0, (hw - min(cw, hw - 24)) * 0.5),
-                    y=hy + 132.0,
-                    width=min(cw, hw - 24.0),
-                    height=ch,
-                    text=cap_txt,
-                    originalText=cap_txt,
-                    fontSize=cap_fs,
-                    fontFamily=1,
-                    textAlign="center",
-                    verticalAlign="top",
-                    containerId=None,
-                    lineHeight=1.25,
-                    autoResize=True,
-                    strokeColor="#78350f",
-                    roundness=None,
-                )
+                _text_el(f"ag_herocap_{spec.slide_id}", fid, next_seq(), cap_txt,
+                         x=hx + (hw - cw) * 0.5, y=hy + 64.0 + stat_fs * 1.15 + 34.0, width=cw, height=ch,
+                         font_size=cap_fs, align="center", line_height=1.25, groupIds=hero_group)
             )
 
     # 4. Compute deterministic non-overlapping node slots
@@ -974,7 +1006,9 @@ def _compile_slide_elements(
     center_x = ox + SLIDE_W * 0.5
     left_slots = [slot for slot in slots.values() if slot[0] + slot[2] < center_x]
     right_slots = [slot for slot in slots.values() if slot[0] > center_x]
+    compare_spine: float | None = None
     if arch_low == "comparison_matrix" and left_slots and right_slots:
+        compare_spine = center_x
         column_slots = left_slots + right_slots
         top = min(y for _, y, _, _ in column_slots)
         height = max(y + h for _, y, _, h in column_slots) - top
@@ -989,11 +1023,9 @@ def _compile_slide_elements(
                 width=0,
                 height=height,
                 points=[[0, 0], [0, height]],
-                strokeColor="#cbd5e1",
+                strokeColor=COMPARE_RULE,
                 strokeStyle="dashed",
                 strokeWidth=1,
-                roughness=0,
-                roundness=None,
             )
         )
 
@@ -1036,6 +1068,24 @@ def _compile_slide_elements(
         if slots[nd.id] in left_slots
     }
 
+    def node_copy(nd: SlideNode) -> str:
+        speaker, suppress_prefix = speakers[nd.id]
+        use_prefix = speaker and not suppress_prefix and (show_speaker_prefix or speaker.casefold() in source_tags)
+        return f"[{speaker}] {nd.label}" if use_prefix else nd.label
+
+    def node_inset(nd: SlideNode) -> float:
+        return 0.0 if (nd.role or "claim").lower() in ("synthesis", "question", "assumption", "tension") else _DATUM_H
+
+    # One body size per slide (the largest every card can hold) so the plate reads as one typeset
+    # page; the synthesis anchor is set on its own, one step larger where it fits.
+    body_nodes = [nd for nd in visible_nodes if (nd.role or "").lower() != "synthesis"]
+    def fits_at(nd: SlideNode, size: int) -> bool:
+        x, y, w, h = slots[nd.id]
+        return _fit_node_text(node_copy(nd), nd.detail, w - 18.0, h - node_inset(nd) - 8.0, size, _SANS_ADVANCE)[1] == size
+
+    # The fitter's wrap budget is not monotonic in size, so test each size on every card.
+    body_size = next((size for size in (20, 18, 17, 16, 15, 14, 13) if all(fits_at(nd, size) for nd in body_nodes)), 12)
+
     for nd in visible_nodes:
         sx, sy, sw, sh = slots[nd.id]
         role = (nd.role or "claim").lower()
@@ -1052,13 +1102,17 @@ def _compile_slide_elements(
         txt_id = f"ag_ntxt_{spec.slide_id}_{nd.id}"
         node_box_ids[nd.id] = box_id
 
-        speaker, suppress_prefix = speakers[nd.id]
-        use_prefix = speaker and not suppress_prefix and (show_speaker_prefix or speaker.casefold() in source_tags)
-        prefix = f"[{speaker}] " if use_prefix else ""
-        wrapped, font_sz, tw_n, th_n = _fit_node_text(f"{prefix}{nd.label}", nd.detail, sw, sh)
+        datum = pal.get("datum")
+        top_inset = _DATUM_H if datum else 0.0
+        size_cap = 22 if role == "synthesis" else body_size
+        # Left-aligned editorial copy with a 16px measure inset; the datum bar takes the top 4px.
+        wrapped, font_sz, tw_n, th_n = _fit_node_text(node_copy(nd), nd.detail, sw - 18.0, sh - top_inset - 8.0, size_cap, _SANS_ADVANCE)
+        text_w = min(tw_n, sw - 32.0)
+        text_h = min(th_n, sh - top_inset - 12.0)
 
-        stroke_style = "dashed" if role in ("assumption", "question", "tension") else "solid"
-        stroke_w = 2.5 if role in ("synthesis", "verified", "objection", "stat") else 2.0
+        stroke_style = "dotted" if role in _DOTTED_ROLES else ("dashed" if role in _DASHED_ROLES else "solid")
+        stroke_w = 1.5 if role in ("verified", "tension") or stroke_style == "dotted" else 1.0
+        group = [f"ag_grp_{spec.slide_id}_{nd.id}"]
 
         box_el = _base_el(
             box_id,
@@ -1073,30 +1127,30 @@ def _compile_slide_elements(
             strokeColor=pal["stroke"],
             strokeStyle=stroke_style,
             strokeWidth=stroke_w,
+            groupIds=group,
             boundElements=[{"id": txt_id, "type": "text"}],
+            customData={"role": role},
         )
-        txt_el = _base_el(
-            txt_id,
-            "text",
-            fid,
-            next_seq(),
-            x=round(sx + max(10.0, (sw - min(tw_n, sw - 16.0)) * 0.5), 1),
-            y=round(sy + max(8.0, (sh - min(th_n, sh - 12.0)) * 0.5), 1),
-            width=round(min(tw_n, sw - 16.0), 1),
-            height=round(min(th_n, sh - 12.0), 1),
-            text=wrapped,
-            originalText=wrapped,
-            fontSize=font_sz,
-            fontFamily=1,
-            textAlign="center",
-            verticalAlign="middle",
-            containerId=box_id,
-            lineHeight=1.22,
-            autoResize=True,
-            strokeColor=pal["text"],
-            roundness=None,
+        txt_el = _text_el(
+            txt_id, fid, next_seq(), wrapped,
+            x=sx + 16.0,
+            y=sy + top_inset + max(6.0, (sh - top_inset - text_h) * 0.5),
+            width=text_w,
+            height=text_h,
+            font_size=font_sz,
+            color=pal["text"],
+            align="left",
+            valign="middle",
+            line_height=1.22,
+            container_id=box_id,
+            groupIds=group,
         )
         elements.append(box_el)
+        if datum:
+            elements.append(
+                _plate_el(f"ag_datum_{spec.slide_id}_{nd.id}", fid, next_seq(), sx, sy, sw, _DATUM_H, datum,
+                          groupIds=group, customData={"decoration": "datum", "datumFor": box_id})
+            )
         elements.append(txt_el)
         box_elements[nd.id] = box_el
 
@@ -1114,6 +1168,12 @@ def _compile_slide_elements(
     ) -> None:
         x, y, w, h = rect
         placed_labels.append(rect)
+        if container_id is None and compare_spine is not None and x < compare_spine < x + w:
+            # Excalidraw masks bound labels but not free text: knock the dashed spine out behind it.
+            elements.append(
+                _plate_el(label_id.replace("ag_albl_", "ag_lblmask_", 1), fid, next_seq(), x - 3.0, y, w + 6.0, h, PLATE,
+                          locked=True, customData={"decoration": "mask"})
+            )
         elements.append(
             _base_el(
                 label_id,
@@ -1149,7 +1209,7 @@ def _compile_slide_elements(
         dx, dy = p1[0] - p0[0], p1[1] - p0[1]
         hero_path = [p0, p1]
         hero_arr_id = f"ag_heroarr_{spec.slide_id}"
-        hero_color = "#d97706"
+        hero_color = BRASS
         elements.append(
             _base_el(
                 hero_arr_id,
@@ -1166,7 +1226,7 @@ def _compile_slide_elements(
                 startArrowhead=None,
                 endArrowhead="arrow",
                 strokeColor=hero_color,
-                strokeWidth=2.5,
+                strokeWidth=2,
             )
         )
         hero_box["boundElements"] = [{"id": hero_arr_id, "type": "arrow"}]
@@ -1214,6 +1274,7 @@ def _compile_slide_elements(
         xs, ys = zip(*rel_pts)
         lbl_id = f"ag_albl_{spec.slide_id}_{e_idx}"
         floating = spotlight_bypass or _is_short_horizontal_arrow(path)
+        orthogonal = all(abs(b[0] - a[0]) < 0.5 or abs(b[1] - a[1]) < 0.5 for a, b in zip(path, path[1:]))
         container_id = None if floating else arr_id
 
         arr_el = _base_el(
@@ -1226,7 +1287,7 @@ def _compile_slide_elements(
             width=max(round(max(xs) - min(xs), 1), 1.0),
             height=max(round(max(ys) - min(ys), 1), 1.0),
             points=rel_pts,
-            roundness={"type": 2},
+            roundness=None if orthogonal else {"type": 2},
             startBinding={"elementId": node_box_ids[edge.src], "focus": 0, "gap": 6},
             endBinding={"elementId": node_box_ids[edge.dst], "focus": 0, "gap": 6},
             startArrowhead=None,
@@ -1251,48 +1312,47 @@ def _compile_slide_elements(
                 rect = _arrow_label_rect(path, label_size, gap)
             add_arrow_label(lbl_id, lbl_txt, rect, label_font_size, es["stroke"], container_id)
 
-    # 6. Let a full citation use its own line when it cannot share the takeaway line.
-    footer_budget = int((SAFE_RIGHT - SAFE_LEFT - 10) / (13 * 0.57))
-    footer_parts: list[str] = []
-    if spec.takeaway:
-        footer_parts.append(_word_truncate(f"Takeaway: {spec.takeaway}", footer_budget))
+    # 6. Takeaway strip: hairline, editorial punchline left, cobalt mono reference right.
+    inner = SAFE_RIGHT - SAFE_LEFT
+    ref_txt = ""
     if spec.source_badge:
         source, sep, reference = spec.source_badge.partition(":")
+        ref_budget = int((inner - 10) / (11 * 0.6))
         if sep and source in ("Google AI", "Google"):
-            footer_parts.append(_word_truncate(f"Ref: Google AI · {reference.strip()}", footer_budget))
+            ref_txt = _word_truncate(f"Ref: Google AI · {reference.strip()}", ref_budget)
         elif sep and source in ("Web", "DDG"):
-            footer_parts.append(_word_truncate(f"Ref: Web · {reference.strip()}", footer_budget))
+            ref_txt = _word_truncate(f"Ref: Web · {reference.strip()}", ref_budget)
         else:
             clean_ref = reference if sep and source in ("Wiki", "Wikipedia") else spec.source_badge
-            footer_parts.append(f"Ref: Wikipedia · {_word_truncate(clean_ref, 52)}")
-    if footer_parts:
-        ftxt = "  |  ".join(footer_parts)
-        if len(ftxt) > footer_budget:
-            ftxt = "\n".join(footer_parts)
-        fw, fh = _estimate_text_box(ftxt, 13)
-        elements.append(
-            _base_el(
-                f"ag_footer_{spec.slide_id}",
-                "text",
-                fid,
-                next_seq(),
-                x=ox + SAFE_LEFT,
-                y=oy + SLIDE_H - (38.0 if "\n" in ftxt else 30.0),
-                width=min(fw, SLIDE_W - SAFE_LEFT * 2),
-                height=fh,
-                text=ftxt,
-                originalText=ftxt,
-                fontSize=13,
-                fontFamily=2,
-                textAlign="left",
-                verticalAlign="top",
-                containerId=None,
-                lineHeight=1.2,
-                autoResize=True,
-                strokeColor="#334155",
-                roundness=None,
+            ref_txt = f"Ref: Wikipedia · {_word_truncate(clean_ref, 52)}"
+    take_txt = _word_truncate(spec.takeaway, int(inner / (13 * 0.55))) if spec.takeaway else ""
+    if take_txt or ref_txt:
+        # Largest pair that shares one line; otherwise stack the reference under the takeaway.
+        take_fs, ref_fs, stacked = 13, 11, True
+        for t_fs, r_fs in ((14, 12), (14, 11), (13, 11)):
+            if (_sans_w(take_txt, t_fs) if take_txt else 0.0) + (_mono_w(ref_txt, r_fs) if ref_txt else 0.0) + 28.0 <= inner:
+                take_fs, ref_fs, stacked = t_fs, r_fs, False
+                break
+        rule_y = oy + SLIDE_H - (40.0 if stacked else 36.0)
+        elements.append(_rule_el(f"ag_footrule_{spec.slide_id}", fid, next_seq(), ox + SAFE_LEFT, rule_y, inner, PLATE_RULE))
+        line_y = rule_y + (5.0 if stacked else 9.0)
+        if take_txt:
+            take_w = min(_sans_w(take_txt, take_fs) + 4.0, inner)
+            elements.append(
+                _text_el(f"ag_takeaway_{spec.slide_id}", fid, next_seq(), take_txt,
+                         x=ox + SAFE_LEFT, y=line_y, width=take_w, height=take_fs * 1.2, font_size=take_fs)
             )
-        )
+        if ref_txt:
+            ref_w = min(_mono_w(ref_txt, ref_fs) + 2.0, inner)
+            # Shared baseline with the takeaway (Helvetica 0.87em vs Cascadia 0.95em ascent in a 1.2 line).
+            ref_y = line_y + take_fs * 0.87 - ref_fs * 0.95 if take_txt and not stacked else line_y
+            if take_txt and stacked:
+                ref_y = line_y + take_fs * 1.2 + 1.0
+            elements.append(
+                _text_el(f"ag_footer_{spec.slide_id}", fid, next_seq(), ref_txt,
+                         x=ox + SAFE_RIGHT - ref_w, y=ref_y, width=ref_w, height=ref_fs * 1.2,
+                         font_size=ref_fs, family=FONT_MONO, color=COBALT, align="right")
+            )
 
     return elements
 
@@ -1663,7 +1723,7 @@ class ExcalidrawLiveBridge:
                 }} else if (el.type === "rectangle" && lastPos[id]) {{
                     const [lx, ly] = lastPos[id];
                     if (Math.hypot((el.x || 0) - lx, (el.y || 0) - ly) > 8) {{
-                        pinnedUserMoved.set(id, {{ x: el.x, y: el.y }});
+                        pinnedUserMoved.set(id, {{ x: el.x, y: el.y, dx: el.x - lx, dy: el.y - ly }});
                     }}
                 }}
             }}
@@ -1672,6 +1732,11 @@ class ExcalidrawLiveBridge:
                 const pin = pinnedUserMoved.get(el.id);
                 if (pin) {{
                     return {{ ...el, x: pin.x, y: pin.y }};
+                }}
+                // A card's datum bar and bound text travel with the card the human dragged.
+                const owner = pinnedUserMoved.get(el.containerId || (el.customData || {{}}).datumFor || "");
+                if (owner) {{
+                    return {{ ...el, x: el.x + owner.dx, y: el.y + owner.dy }};
                 }}
                 return el;
             }}).concat(userAdded);

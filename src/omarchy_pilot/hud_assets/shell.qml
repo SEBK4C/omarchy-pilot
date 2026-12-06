@@ -38,7 +38,7 @@ ShellRoot {
 
     property real rippleX: 0
     property real rippleY: 0
-    property string rippleColor: "#3B82F6"
+    property string rippleColor: "#3B74D4"
     property bool rippleActive: false
     property string rippleLabel: ""
     property real rippleConfidence: -1
@@ -54,6 +54,79 @@ ShellRoot {
     property bool lastActivityBusy: false
 
     property real overlayOpacity: 1.0
+
+    // ---- Ulm instrument palette (calibrated, not neon) ----------------------
+    readonly property color inkColor: "#F2F4F0"        // alabaster ink
+    readonly property color inkMuted: "#BCC6D2"        // secondary ink on cobalt-slate (≈8:1)
+    readonly property color inkDim: "#8E9BAD"          // tertiary ink (≈5.7:1)
+    readonly property color groundColor: "#F0132238"   // deep Ulm cobalt-slate @ 94%
+    readonly property color hairlineColor: "#2B4162"   // 1px hairline
+    readonly property color wellColor: "#1A2C47"       // recessed instrument well
+    readonly property color keylineColor: "#B30A1220"  // dark keyline under brackets (legible on any wallpaper)
+    readonly property color cobaltColor: "#3B74D4"     // steel cobalt
+    readonly property color opticalColor: "#1D54B5"    // optical cobalt
+    readonly property color emeraldColor: "#15805B"    // anodized emerald
+    readonly property color ochreColor: "#C27803"      // signal ochre
+    readonly property color vermilionColor: "#D9411E"  // international signal vermilion
+
+    // Signal colours are calibrated for strokes and fills; text set in them is lifted
+    // toward the alabaster ink so it clears 4.5:1 on the cobalt-slate ground.
+    function readableTone(c) {
+        return Qt.tint(c, Qt.rgba(0.949, 0.957, 0.941, 0.5))
+    }
+    // Ink for text sitting ON a solid signal fill (sequence tags).
+    function inkOn(c) {
+        var l = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+        return l > 0.58 ? "#132238" : "#F2F4F0"
+    }
+
+    // Signature move: optical viewfinder registration brackets. Four precision
+    // L-brackets drawn as crisp rectangles over a dark keyline so they read on
+    // light and dark wallpapers alike, plus an optional 1px hairline frame.
+    component BracketSet: Item {
+        id: bs
+        property color tone: "#F2F4F0"
+        property real arm: 12
+        property real stroke: 1.5
+        readonly property real a: Math.max(stroke * 2, Math.min(arm, width * 0.42, height * 0.42))
+        Rectangle { x: 0; y: 0; width: bs.a; height: bs.stroke; color: bs.tone }
+        Rectangle { x: 0; y: 0; width: bs.stroke; height: bs.a; color: bs.tone }
+        Rectangle { x: bs.width - bs.a; y: 0; width: bs.a; height: bs.stroke; color: bs.tone }
+        Rectangle { x: bs.width - bs.stroke; y: 0; width: bs.stroke; height: bs.a; color: bs.tone }
+        Rectangle { x: 0; y: bs.height - bs.stroke; width: bs.a; height: bs.stroke; color: bs.tone }
+        Rectangle { x: 0; y: bs.height - bs.a; width: bs.stroke; height: bs.a; color: bs.tone }
+        Rectangle { x: bs.width - bs.a; y: bs.height - bs.stroke; width: bs.a; height: bs.stroke; color: bs.tone }
+        Rectangle { x: bs.width - bs.stroke; y: bs.height - bs.a; width: bs.stroke; height: bs.a; color: bs.tone }
+    }
+
+    component ViewfinderBrackets: Item {
+        id: vf
+        property color tone: "#3B74D4"
+        property color keyline: "#B30A1220"
+        property real arm: 12
+        property real stroke: 1.5
+        property real frameAlpha: 0.0
+        Rectangle {
+            anchors.fill: parent
+            visible: vf.frameAlpha > 0
+            color: "transparent"
+            border.width: 1
+            border.color: Qt.rgba(vf.tone.r, vf.tone.g, vf.tone.b, vf.frameAlpha)
+        }
+        BracketSet {
+            anchors.fill: parent
+            anchors.margins: -1
+            tone: vf.keyline
+            arm: vf.arm + 1
+            stroke: vf.stroke + 2
+        }
+        BracketSet {
+            anchors.fill: parent
+            tone: vf.tone
+            arm: vf.arm
+            stroke: vf.stroke
+        }
+    }
     property int reloadTick: 0
     property var hudState: ({
         spotlight: false,
@@ -74,17 +147,16 @@ ShellRoot {
 
     function phaseColorHex(phase) {
         var p = String(phase || "").toLowerCase().trim()
-        if (p === "capturing") return "#7dcfff"
-        if (p === "redacting") return "#10b981"
-        if (p === "locating") return "#7aa2f7"
-        if (p === "clicking") return "#10b981"
-        if (p === "typing") return "#bb9af7"
-        if (p === "waiting") return "#f59e0b"
-        if (p === "backtracking") return "#f97316"
-        if (p === "auditing") return "#06b6d4"
-        if (p === "done" || p === "success") return "#10b981"
-        if (p === "error" || p === "failed" || p === "paused") return "#f7768e"
-        return "#7dcfff"
+        if (p === "capturing") return "#3B74D4"        // steel cobalt
+        if (p === "redacting") return "#15805B"        // anodized emerald
+        if (p === "locating") return "#1D54B5"         // optical cobalt
+        if (p === "clicking") return "#15805B"
+        if (p === "typing") return "#3B74D4"
+        if (p === "auditing") return "#3B74D4"
+        if (p === "done" || p === "success" || p === "verified") return "#15805B"
+        if (p === "waiting" || p === "paused" || p === "warning" || p === "backtracking") return "#C27803"   // signal ochre
+        if (p === "error" || p === "failed" || p === "alert" || p === "blocked" || p === "approval") return "#D9411E"   // signal vermilion
+        return "#3B74D4"
     }
 
     function phaseDisplayLabel(act, isPaused, effPhase) {
@@ -108,9 +180,9 @@ ShellRoot {
     function confidenceColorHex(val) {
         var n = Number(val)
         var pct = n <= 1.0 ? n * 100 : n
-        if (pct >= 80) return "#10b981"
-        if (pct >= 55) return "#f59e0b"
-        return "#f7768e"
+        if (pct >= 80) return "#15805B"
+        if (pct >= 55) return "#C27803"
+        return "#D9411E"
     }
 
     function formatLatency(val) {
@@ -220,12 +292,12 @@ ShellRoot {
         root.effectivePhase !== "error" &&
         root.effectivePhase !== "paused"
     )
-    readonly property color phaseColor: safeColor(phaseColorHex(root.effectivePhase), "#7dcfff")
+    readonly property color phaseColor: safeColor(phaseColorHex(root.effectivePhase), "#3B74D4")
     readonly property string activityAgentName: activityObj ? String(activityObj.agent || "").trim() : ""
     readonly property color activityAgentColor: safeColor(activityObj ? activityObj.agent_color : "", root.phaseColor)
     readonly property string activityPhaseText: phaseDisplayLabel(activityObj, root.paused && root.activityActive, root.effectivePhase)
     readonly property string activityConfText: activityObj ? formatConfidence(activityObj.confidence) : ""
-    readonly property color activityConfColor: safeColor(activityObj ? confidenceColorHex(activityObj.confidence) : "", "#10b981")
+    readonly property color activityConfColor: safeColor(activityObj ? confidenceColorHex(activityObj.confidence) : "", "#15805B")
     readonly property string activityLatText: activityObj ? formatLatency(activityObj.latency_ms) : ""
     readonly property int activityStepTotal: activityObj ? Math.max(0, Number(activityObj.step_total || 0)) : 0
     readonly property int activityStepNum: activityObj
@@ -279,7 +351,7 @@ ShellRoot {
     readonly property string stageCardCountdown: stageCardObj ? String(stageCardObj.countdown || "").trim() : ""
     readonly property string stageCardPos: stageCardObj ? String(stageCardObj.position || "center").toLowerCase().trim() : "center"
     readonly property bool stageCardDimBg: !!(stageCardObj && stageCardObj.dim_background === true)
-    readonly property color stageCardColor: safeColor(stageCardObj ? stageCardObj.color : "", "#7dcfff")
+    readonly property color stageCardColor: safeColor(stageCardObj ? stageCardObj.color : "", "#3B74D4")
 
     readonly property var activityRouteObj: (activityObj && activityObj.route && typeof activityObj.route === "object")
         ? activityObj.route
@@ -332,7 +404,7 @@ ShellRoot {
     readonly property string toastTitle: toastObj ? String(toastObj.title || "").trim() : ""
     readonly property string toastDetail: toastObj ? String(toastObj.detail || "").trim() : ""
     readonly property string toastIcon: toastObj ? String(toastObj.icon || "").trim() : ""
-    readonly property color toastColor: safeColor(toastObj ? toastObj.color : "", "#7dcfff")
+    readonly property color toastColor: safeColor(toastObj ? toastObj.color : "", "#3B74D4")
     readonly property bool toastActive: !!(
         toastObj &&
         toastTitle.length > 0 &&
@@ -392,7 +464,7 @@ ShellRoot {
                 if (!skipStartupReplay) {
                     root.rippleX = Number(parsed.ripple.x || 0)
                     root.rippleY = Number(parsed.ripple.y || 0)
-                    root.rippleColor = root.safeColor(parsed.ripple.color, "#3B82F6")
+                    root.rippleColor = root.safeColor(parsed.ripple.color, "#3B74D4")
                     root.rippleActive = true
                     rippleAnim.restart()
 
@@ -686,7 +758,7 @@ ShellRoot {
                         if (width < 16 || height < 16) return
 
                         var clr = root.phaseColor
-                        var r = 10
+                        var r = 3
                         var inset = 2
                         var x0 = inset
                         var y0 = inset
@@ -703,19 +775,19 @@ ShellRoot {
                         ctx.arcTo(x0, y0 + h, x0, y0, rr)
                         ctx.arcTo(x0, y0, x0 + w, y0, rr)
                         ctx.closePath()
-                        ctx.strokeStyle = Qt.rgba(clr.r, clr.g, clr.b, 0.24)
+                        ctx.strokeStyle = Qt.rgba(clr.r, clr.g, clr.b, 0.30)
                         ctx.lineWidth = 1.0
-                        if (ctx.setLineDash) ctx.setLineDash([8, 6])
+                        if (ctx.setLineDash) ctx.setLineDash([2, 6])
                         ctx.stroke()
                         ctx.restore()
 
                         // Subtle corner brackets
-                        var arm = Math.min(20, Math.max(10, Math.min(w, h) * 0.12))
+                        var arm = Math.min(18, Math.max(10, Math.min(w, h) * 0.08))
                         ctx.save()
-                        ctx.strokeStyle = Qt.rgba(clr.r, clr.g, clr.b, 0.45)
-                        ctx.lineWidth = 1.4
-                        ctx.lineCap = "round"
-                        ctx.lineJoin = "round"
+                        ctx.strokeStyle = Qt.rgba(clr.r, clr.g, clr.b, 0.78)
+                        ctx.lineWidth = 2
+                        ctx.lineCap = "butt"
+                        ctx.lineJoin = "miter"
 
                         // Top-left
                         ctx.beginPath()
@@ -764,9 +836,9 @@ ShellRoot {
                     : Math.max(6, Math.min(root.safeWinH - height - 6, root.scopeY + 8))
                 width: Math.min(340, scopeBadgeRow.implicitWidth + 16)
                 height: 22
-                radius: 8
-                color: "#eb0d111a"
-                border.color: Qt.rgba(root.phaseColor.r, root.phaseColor.g, root.phaseColor.b, 0.72)
+                radius: 3
+                color: root.groundColor
+                border.color: root.hairlineColor
                 border.width: 1
                 opacity: scopeHalo.opacity + 0.18
 
@@ -778,7 +850,6 @@ ShellRoot {
                     Rectangle {
                         width: 6
                         height: 6
-                        radius: 3
                         color: root.phaseColor
                         anchors.verticalCenter: parent.verticalCenter
                     }
@@ -787,9 +858,9 @@ ShellRoot {
                         id: scopeBadgeLbl
                         textFormat: Text.PlainText
                         text: root.scopeBadgeLabel
-                        color: "#e2e8f0"
+                        color: root.inkColor
                         font.pixelSize: 11
-                        font.bold: true
+                        font.weight: Font.DemiBold
                         elide: Text.ElideRight
                         width: Math.min(scopeBadgeMetrics.advanceWidth, 306)
                         anchors.verticalCenter: parent.verticalCenter
@@ -814,7 +885,7 @@ ShellRoot {
                 Rectangle {
                     anchors.fill: parent
                     visible: root.stageCardDimBg
-                    color: "#6b04070e"
+                    color: "#700A1220"
                 }
 
                 Item {
@@ -827,30 +898,37 @@ ShellRoot {
                         ? 54
                         : Math.max(54, Math.min(root.safeWinH - height - 150, Math.round((root.safeWinH - height) * 0.40)))
 
-                    // Ambient shadow
+                    // Layered soft shadow (spread steps stand in for blur)
                     Rectangle {
                         anchors.fill: parent
-                        anchors.leftMargin: 3
-                        anchors.topMargin: 8
-                        anchors.rightMargin: -3
-                        anchors.bottomMargin: -8
-                        radius: 22
-                        color: "#7a04070e"
+                        anchors.margins: -6
+                        anchors.topMargin: -2
+                        anchors.bottomMargin: -12
+                        radius: 10
+                        color: "#1F0A1220"
+                    }
+                    Rectangle {
+                        anchors.fill: parent
+                        anchors.margins: -2
+                        anchors.bottomMargin: -5
+                        radius: 6
+                        color: "#400A1220"
                     }
 
                     Rectangle {
                         anchors.fill: parent
-                        radius: 20
-                        color: "#f00c111c"
-                        border.color: Qt.rgba(root.stageCardColor.r, root.stageCardColor.g, root.stageCardColor.b, 0.56)
-                        border.width: 1.5
+                        radius: 4
+                        color: root.groundColor
+                        border.color: root.hairlineColor
+                        border.width: 1
                         clip: true
 
+                        // Top datum in the card's signal colour
                         Rectangle {
                             anchors.left: parent.left
+                            anchors.right: parent.right
                             anchors.top: parent.top
-                            anchors.bottom: parent.bottom
-                            width: 5
+                            height: 3
                             color: root.stageCardColor
                         }
 
@@ -859,9 +937,9 @@ ShellRoot {
                             anchors.left: parent.left
                             anchors.right: parent.right
                             anchors.top: parent.top
-                            anchors.leftMargin: 34
+                            anchors.leftMargin: 30
                             anchors.rightMargin: 30
-                            anchors.topMargin: 24
+                            anchors.topMargin: 26
                             spacing: 12
 
                             // Header badge + Budget + Countdown row
@@ -873,20 +951,20 @@ ShellRoot {
                                 Rectangle {
                                     visible: root.stageCardBadge.length > 0
                                     height: 24
-                                    width: stageBadgeLbl.implicitWidth + 18
-                                    radius: 12
-                                    color: Qt.rgba(root.stageCardColor.r, root.stageCardColor.g, root.stageCardColor.b, 0.16)
-                                    border.color: Qt.rgba(root.stageCardColor.r, root.stageCardColor.g, root.stageCardColor.b, 0.52)
+                                    width: stageBadgeLbl.implicitWidth + 16
+                                    radius: 2
+                                    color: Qt.rgba(root.stageCardColor.r, root.stageCardColor.g, root.stageCardColor.b, 0.18)
+                                    border.color: Qt.rgba(root.stageCardColor.r, root.stageCardColor.g, root.stageCardColor.b, 0.70)
                                     border.width: 1
 
                                     Text {
                                         id: stageBadgeLbl
                                         anchors.centerIn: parent
                                         textFormat: Text.PlainText
-                                        text: root.stageCardBadge.toUpperCase()
-                                        color: root.stageCardColor
-                                        font.pixelSize: 11
-                                        font.bold: true
+                                        text: root.stageCardBadge
+                                        color: root.readableTone(root.stageCardColor)
+                                        font.pixelSize: 12
+                                        font.weight: Font.DemiBold
                                     }
                                 }
 
@@ -894,9 +972,9 @@ ShellRoot {
                                     visible: root.stageCardBudgetText.length > 0
                                     height: 24
                                     width: stageBudgetLbl.implicitWidth + 16
-                                    radius: 12
-                                    color: Qt.rgba(0.06, 0.72, 0.50, 0.16)
-                                    border.color: Qt.rgba(0.06, 0.72, 0.50, 0.48)
+                                    radius: 2
+                                    color: root.wellColor
+                                    border.color: root.hairlineColor
                                     border.width: 1
 
                                     Text {
@@ -904,9 +982,10 @@ ShellRoot {
                                         anchors.centerIn: parent
                                         textFormat: Text.PlainText
                                         text: root.stageCardBudgetText
-                                        color: "#34d399"
+                                        color: root.readableTone(root.emeraldColor)
                                         font.pixelSize: 12
-                                        font.bold: true
+                                        font.weight: Font.DemiBold
+                                        font.features: { "tnum": 1 }
                                     }
                                 }
 
@@ -914,9 +993,9 @@ ShellRoot {
                                     visible: root.stageCardCountdown.length > 0
                                     height: 24
                                     width: stageCntLbl.implicitWidth + 16
-                                    radius: 12
-                                    color: Qt.rgba(0.96, 0.62, 0.04, 0.18)
-                                    border.color: Qt.rgba(0.96, 0.62, 0.04, 0.55)
+                                    radius: 2
+                                    color: Qt.rgba(0.76, 0.47, 0.01, 0.18)
+                                    border.color: Qt.rgba(0.76, 0.47, 0.01, 0.70)
                                     border.width: 1
 
                                     Text {
@@ -924,9 +1003,10 @@ ShellRoot {
                                         anchors.centerIn: parent
                                         textFormat: Text.PlainText
                                         text: root.stageCardCountdown
-                                        color: "#fbbf24"
+                                        color: root.readableTone(root.ochreColor)
                                         font.pixelSize: 12
-                                        font.bold: true
+                                        font.weight: Font.DemiBold
+                                        font.features: { "tnum": 1 }
                                     }
                                 }
                             }
@@ -937,7 +1017,7 @@ ShellRoot {
                                 width: parent.width
                                 textFormat: Text.PlainText
                                 text: root.stageCardTitle
-                                color: "#f4f8ff"
+                                color: root.inkColor
                                 font.pixelSize: 28
                                 font.bold: true
                                 wrapMode: Text.WordWrap
@@ -951,10 +1031,10 @@ ShellRoot {
                                 Rectangle {
                                     height: 40
                                     width: Math.min(310, fromChipTxt.implicitWidth + 28)
-                                    radius: 11
-                                    color: Qt.rgba(0.49, 0.81, 1.0, 0.15)
-                                    border.color: Qt.rgba(0.49, 0.81, 1.0, 0.58)
-                                    border.width: 1.2
+                                    radius: 3
+                                    color: root.wellColor
+                                    border.color: Qt.rgba(0.23, 0.45, 0.83, 0.80)
+                                    border.width: 1
                                     anchors.verticalCenter: parent.verticalCenter
 
                                     Text {
@@ -962,7 +1042,7 @@ ShellRoot {
                                         anchors.centerIn: parent
                                         textFormat: Text.PlainText
                                         text: root.stageCardFrom
-                                        color: "#bae6fd"
+                                        color: root.inkColor
                                         font.pixelSize: 21
                                         font.bold: true
                                         elide: Text.ElideRight
@@ -974,7 +1054,7 @@ ShellRoot {
                                 Text {
                                     textFormat: Text.PlainText
                                     text: "━━▶"
-                                    color: root.stageCardColor
+                                    color: root.readableTone(root.stageCardColor)
                                     font.pixelSize: 22
                                     font.bold: true
                                     anchors.verticalCenter: parent.verticalCenter
@@ -983,18 +1063,18 @@ ShellRoot {
                                 Rectangle {
                                     height: 40
                                     width: Math.min(310, toChipTxt.implicitWidth + 28)
-                                    radius: 11
-                                    color: Qt.rgba(0.06, 0.72, 0.50, 0.18)
-                                    border.color: Qt.rgba(0.06, 0.72, 0.50, 0.62)
-                                    border.width: 1.2
+                                    radius: 3
+                                    color: Qt.rgba(0.08, 0.50, 0.36, 0.22)
+                                    border.color: Qt.rgba(0.08, 0.50, 0.36, 0.95)
+                                    border.width: 1
                                     anchors.verticalCenter: parent.verticalCenter
 
                                     Text {
                                         id: toChipTxt
                                         anchors.centerIn: parent
                                         textFormat: Text.PlainText
-                                        text: "🎯 " + root.stageCardTo
-                                        color: "#6ee7b7"
+                                        text: root.stageCardTo
+                                        color: root.inkColor
                                         font.pixelSize: 21
                                         font.bold: true
                                         elide: Text.ElideRight
@@ -1010,7 +1090,7 @@ ShellRoot {
                                 width: parent.width
                                 textFormat: Text.PlainText
                                 text: root.stageCardBody
-                                color: "#cdd9f2"
+                                color: root.inkMuted
                                 font.pixelSize: 17
                                 lineHeight: 1.36
                                 wrapMode: Text.WordWrap
@@ -1057,7 +1137,7 @@ ShellRoot {
                         if (!root.hudState.spotlight || ovs.length === 0) return
 
                         ctx.globalCompositeOperation = "source-over"
-                        ctx.fillStyle = "rgba(6, 9, 16, 0.34)"
+                        ctx.fillStyle = "rgba(10, 18, 32, 0.40)"
                         ctx.fillRect(0, 0, width, height)
 
                         ctx.globalCompositeOperation = "destination-out"
@@ -1069,7 +1149,7 @@ ShellRoot {
                             var by = Number(o.y0 || 0) - 4
                             var bw = Math.max(28, Number(o.x1 || 0) - Number(o.x0 || 0)) + 8
                             var bh = Math.max(28, Number(o.y1 || 0) - Number(o.y0 || 0)) + 8
-                            roundRectPath(ctx, bx, by, bw, bh, 10)
+                            roundRectPath(ctx, bx, by, bw, bh, 3)
                             ctx.fill()
                         }
                         ctx.globalCompositeOperation = "source-over"
@@ -1096,7 +1176,7 @@ ShellRoot {
                             var px = Number(o.port_x)
                             var py = Number(o.port_y)
                             var side = String(o.side || "left")
-                            var accent = root.safeColor(o.color, "#3B82F6")
+                            var accent = root.safeColor(o.color, "#3B74D4")
 
                             var dx = px - ax
                             var dy = py - ay
@@ -1120,36 +1200,28 @@ ShellRoot {
                             ctx.beginPath()
                             ctx.moveTo(ax, ay)
                             ctx.bezierCurveTo(c1x, c1y, c2x, c2y, px, py)
-                            ctx.strokeStyle = "rgba(6, 9, 16, 0.36)"
-                            ctx.lineWidth = 2.6
-                            ctx.lineCap = "round"
+                            ctx.strokeStyle = "rgba(10, 18, 32, 0.45)"
+                            ctx.lineWidth = 3
+                            ctx.lineCap = "butt"
                             ctx.stroke()
 
                             ctx.beginPath()
                             ctx.moveTo(ax, ay)
                             ctx.bezierCurveTo(c1x, c1y, c2x, c2y, px, py)
-                            ctx.strokeStyle = Qt.rgba(accent.r, accent.g, accent.b, 0.42)
-                            ctx.lineWidth = 1.2
-                            ctx.lineCap = "round"
+                            ctx.strokeStyle = Qt.rgba(accent.r, accent.g, accent.b, 0.85)
+                            ctx.lineWidth = 1
+                            ctx.lineCap = "butt"
                             ctx.stroke()
 
-                            ctx.beginPath()
-                            ctx.arc(ax, ay, 3.8, 0, Math.PI * 2)
-                            ctx.fillStyle = "rgba(6, 9, 16, 0.45)"
-                            ctx.fill()
-                            ctx.beginPath()
-                            ctx.arc(ax, ay, 2.4, 0, Math.PI * 2)
-                            ctx.fillStyle = Qt.rgba(accent.r, accent.g, accent.b, 0.55)
-                            ctx.fill()
-                            ctx.beginPath()
-                            ctx.arc(ax, ay, 1.2, 0, Math.PI * 2)
-                            ctx.fillStyle = Qt.rgba(1, 1, 1, 0.72)
-                            ctx.fill()
-
-                            ctx.beginPath()
-                            ctx.arc(px, py, 2.2, 0, Math.PI * 2)
-                            ctx.fillStyle = Qt.rgba(accent.r, accent.g, accent.b, 0.55)
-                            ctx.fill()
+                            // Square registration marks at both ends of the leader
+                            ctx.fillStyle = "rgba(10, 18, 32, 0.55)"
+                            ctx.fillRect(ax - 3.5, ay - 3.5, 7, 7)
+                            ctx.fillStyle = Qt.rgba(accent.r, accent.g, accent.b, 1.0)
+                            ctx.fillRect(ax - 2.5, ay - 2.5, 5, 5)
+                            ctx.fillStyle = "rgba(10, 18, 32, 0.55)"
+                            ctx.fillRect(px - 3, py - 3, 6, 6)
+                            ctx.fillStyle = Qt.rgba(accent.r, accent.g, accent.b, 1.0)
+                            ctx.fillRect(px - 2, py - 2, 4, 4)
                         }
                     }
                 }
@@ -1165,83 +1237,65 @@ ShellRoot {
                         readonly property real by: Number(modelData.y0 || 0)
                         readonly property real bw: Math.max(24, Number(modelData.x1 || 0) - bx)
                         readonly property real bh: Math.max(24, Number(modelData.y1 || 0) - by)
-                        readonly property color accentClr: root.safeColor(modelData.color, "#3B82F6")
+                        readonly property color accentClr: root.safeColor(modelData.color, "#3B74D4")
                         readonly property int seqIdx: Number(modelData.index || 0)
                         visible: modelData.no_box !== true && Number(modelData.x1 || 0) > Number(modelData.x0 || 0)
 
-                        // Whisper-light transparent bounding outline + corner ticks so item stays unobstructed
+                        // Crisp 1px hairline frame on the target itself (never covers it)
                         Rectangle {
                             x: boxItem.bx
                             y: boxItem.by
                             width: boxItem.bw
                             height: boxItem.bh
-                            radius: 7
-                            color: Qt.rgba(boxItem.accentClr.r, boxItem.accentClr.g, boxItem.accentClr.b, 0.04)
-                            border.color: Qt.rgba(boxItem.accentClr.r, boxItem.accentClr.g, boxItem.accentClr.b, 0.30)
+                            color: Qt.rgba(boxItem.accentClr.r, boxItem.accentClr.g, boxItem.accentClr.b, 0.05)
+                            border.color: Qt.rgba(boxItem.accentClr.r, boxItem.accentClr.g, boxItem.accentClr.b, 0.55)
                             border.width: 1
                         }
 
-                        // Delicate corner ticks
-                        Canvas {
-                            x: boxItem.bx - 1
-                            y: boxItem.by - 1
-                            width: boxItem.bw + 2
-                            height: boxItem.bh + 2
-                            property color tickClr: boxItem.accentClr
-                            onTickClrChanged: requestPaint()
-                            onWidthChanged: requestPaint()
-                            onHeightChanged: requestPaint()
-                            onPaint: {
-                                var ctx = getContext("2d")
-                                ctx.clearRect(0, 0, width, height)
-                                var c = boxItem.accentClr
-                                var arm = Math.min(8, width * 0.25, height * 0.35)
-                                ctx.strokeStyle = Qt.rgba(c.r, c.g, c.b, 0.54)
-                                ctx.lineWidth = 1.5
-                                ctx.lineCap = "round"
-                                // Top-left
-                                ctx.beginPath(); ctx.moveTo(1, 1 + arm); ctx.lineTo(1, 1); ctx.lineTo(1 + arm, 1); ctx.stroke()
-                                // Top-right
-                                ctx.beginPath(); ctx.moveTo(width - 1 - arm, 1); ctx.lineTo(width - 1, 1); ctx.lineTo(width - 1, 1 + arm); ctx.stroke()
-                                // Bottom-right
-                                ctx.beginPath(); ctx.moveTo(width - 1, height - 1 - arm); ctx.lineTo(width - 1, height - 1); ctx.lineTo(width - 1 - arm, height - 1); ctx.stroke()
-                                // Bottom-left
-                                ctx.beginPath(); ctx.moveTo(1 + arm, height - 1); ctx.lineTo(1, height - 1); ctx.lineTo(1, height - 1 - arm); ctx.stroke()
-                            }
+                        // Signature: optical viewfinder registration brackets, set 4px outside the target
+                        ViewfinderBrackets {
+                            x: boxItem.bx - 4
+                            y: boxItem.by - 4
+                            width: boxItem.bw + 8
+                            height: boxItem.bh + 8
+                            tone: boxItem.accentClr
+                            keyline: root.keylineColor
+                            arm: 12
+                            stroke: 2
                         }
 
+                        // Sequence index tag: square, sits on the top-left bracket
                         Rectangle {
                             visible: root.overlayCount > 1 && boxItem.seqIdx > 0
-                            x: Math.max(8, boxItem.bx - 12)
-                            y: Math.max(32, boxItem.by - 12)
-                            width: 24
-                            height: 24
-                            radius: 12
+                            x: Math.max(8, boxItem.bx - 4)
+                            y: Math.max(32, boxItem.by - 26)
+                            width: 20
+                            height: 20
+                            radius: 2
                             color: boxItem.accentClr
-                            border.color: "#f4f7fc"
-                            border.width: 2
 
                             Text {
                                 anchors.centerIn: parent
                                 textFormat: Text.PlainText
                                 text: String(boxItem.seqIdx)
-                                color: "#090d16"
+                                color: root.inkOn(boxItem.accentClr)
                                 font.pixelSize: 12
-                                font.bold: true
+                                font.weight: Font.Bold
+                                font.features: { "tnum": 1 }
                             }
                         }
 
+                        // Fine reticle (1px) for point targets
                         Item {
                             visible: !!boxItem.modelData.show_crosshair
                             x: boxItem.bx + boxItem.bw / 2 - 12
                             y: boxItem.by + boxItem.bh / 2 - 12
                             width: 24; height: 24
-                            Rectangle { anchors.centerIn: parent; width: 20; height: 1.5; color: Qt.rgba(1, 0.33, 0.33, 0.65) }
-                            Rectangle { anchors.centerIn: parent; width: 1.5; height: 20; color: Qt.rgba(1, 0.33, 0.33, 0.65) }
-                            Rectangle {
-                                anchors.centerIn: parent; width: 8; height: 8; radius: 4
-                                color: "transparent"; border.color: Qt.rgba(1, 1, 1, 0.65); border.width: 1.5
-                            }
+                            Rectangle { x: 0; y: 11.5; width: 8; height: 1; color: root.vermilionColor }
+                            Rectangle { x: 16; y: 11.5; width: 8; height: 1; color: root.vermilionColor }
+                            Rectangle { x: 11.5; y: 0; width: 1; height: 8; color: root.vermilionColor }
+                            Rectangle { x: 11.5; y: 16; width: 1; height: 8; color: root.vermilionColor }
+                            Rectangle { anchors.centerIn: parent; width: 3; height: 3; color: root.inkColor }
                         }
                     }
                 }
@@ -1253,7 +1307,7 @@ ShellRoot {
                     Item {
                         id: cardItem
                         required property var modelData
-                        readonly property string accent: root.safeColor(modelData.color, "#3B82F6")
+                        readonly property string accent: root.safeColor(modelData.color, "#3B74D4")
                         readonly property int seqIdx: Number(modelData.index || 0)
                         readonly property bool hasText: ((modelData.title || "").length > 0 || (modelData.explanation || "").length > 0)
                         visible: hasText && modelData.card_x !== undefined
@@ -1263,30 +1317,37 @@ ShellRoot {
                         width: Number(modelData.card_w || 300)
                         height: Math.max(Number(modelData.card_h || 64), cardCol.implicitHeight + 22)
 
+                        // Layered soft shadow
                         Rectangle {
                             anchors.fill: parent
-                            anchors.leftMargin: 2
-                            anchors.topMargin: 5
-                            anchors.rightMargin: -4
-                            anchors.bottomMargin: -6
-                            radius: 12
-                            color: "#7304070e"
+                            anchors.margins: -3
+                            anchors.bottomMargin: -7
+                            radius: 7
+                            color: "#1F0A1220"
+                        }
+                        Rectangle {
+                            anchors.fill: parent
+                            anchors.margins: -1
+                            anchors.bottomMargin: -3
+                            radius: 5
+                            color: "#400A1220"
                         }
 
                         Rectangle {
                             id: cardSurface
                             anchors.fill: parent
-                            radius: 10
-                            color: "#f7111622"
-                            border.color: "#33415c"
-                            border.width: 1.5
+                            radius: 4
+                            color: root.groundColor
+                            border.color: root.hairlineColor
+                            border.width: 1
                             clip: true
 
+                            // Top datum in the overlay's signal colour
                             Rectangle {
                                 anchors.left: parent.left
+                                anchors.right: parent.right
                                 anchors.top: parent.top
-                                anchors.bottom: parent.bottom
-                                width: 4
+                                height: 2
                                 color: cardItem.accent
                             }
 
@@ -1295,9 +1356,9 @@ ShellRoot {
                                 anchors.left: parent.left
                                 anchors.right: parent.right
                                 anchors.top: parent.top
-                                anchors.leftMargin: 15
-                                anchors.rightMargin: 13
-                                anchors.topMargin: 11
+                                anchors.leftMargin: 14
+                                anchors.rightMargin: 14
+                                anchors.topMargin: 12
                                 spacing: 5
 
                                 Row {
@@ -1307,9 +1368,9 @@ ShellRoot {
 
                                     Rectangle {
                                         visible: root.overlayCount > 1 && cardItem.seqIdx > 0
-                                        width: 20
-                                        height: 20
-                                        radius: 10
+                                        width: 18
+                                        height: 18
+                                        radius: 2
                                         color: cardItem.accent
                                         anchors.verticalCenter: parent.verticalCenter
 
@@ -1317,19 +1378,20 @@ ShellRoot {
                                             anchors.centerIn: parent
                                             textFormat: Text.PlainText
                                             text: String(cardItem.seqIdx)
-                                            color: "#090d16"
+                                            color: root.inkOn(cardItem.accent)
                                             font.pixelSize: 11
-                                            font.bold: true
+                                            font.weight: Font.Bold
+                                            font.features: { "tnum": 1 }
                                         }
                                     }
 
                                     Text {
-                                        width: parent.width - ((root.overlayCount > 1 && cardItem.seqIdx > 0) ? 28 : 0)
+                                        width: parent.width - ((root.overlayCount > 1 && cardItem.seqIdx > 0) ? 26 : 0)
                                         textFormat: Text.PlainText
                                         text: cardItem.modelData.title || ""
-                                        color: "#f4f7fc"
+                                        color: root.inkColor
                                         font.pixelSize: 14
-                                        font.bold: true
+                                        font.weight: Font.DemiBold
                                         wrapMode: Text.WordWrap
                                         anchors.verticalCenter: parent.verticalCenter
                                     }
@@ -1340,7 +1402,7 @@ ShellRoot {
                                     width: parent.width
                                     textFormat: Text.PlainText
                                     text: cardItem.modelData.explanation || ""
-                                    color: "#d2dcf0"
+                                    color: root.inkMuted
                                     font.pixelSize: 13
                                     lineHeight: 1.32
                                     wrapMode: Text.WordWrap
@@ -1350,15 +1412,15 @@ ShellRoot {
                                     visible: (cardItem.modelData.loupe_path || "").length > 0
                                     width: 96
                                     height: 96
-                                    radius: 10
-                                    color: "#0b0e16"
-                                    border.color: cardItem.accent
-                                    border.width: 2
+                                    radius: 2
+                                    color: root.wellColor
+                                    border.color: root.hairlineColor
+                                    border.width: 1
                                     clip: true
 
                                     Image {
                                         anchors.fill: parent
-                                        anchors.margins: 2
+                                        anchors.margins: 1
                                         fillMode: Image.PreserveAspectCrop
                                         cache: false
                                         source: (cardItem.modelData.loupe_path || "").length > 0
@@ -1370,16 +1432,27 @@ ShellRoot {
                                         anchors.right: parent.right
                                         anchors.bottom: parent.bottom
                                         anchors.margins: 4
-                                        width: 30; height: 15; radius: 4
-                                        color: "#cc0a0e18"
+                                        width: 30; height: 15; radius: 2
+                                        color: root.groundColor
                                         Text {
                                             anchors.centerIn: parent
                                             textFormat: Text.PlainText
                                             text: "2.5×"
-                                            color: "#f4f7fc"
-                                            font.pixelSize: 9
-                                            font.bold: true
+                                            color: root.inkColor
+                                            font.pixelSize: 10
+                                            font.weight: Font.DemiBold
+                                            font.features: { "tnum": 1 }
                                         }
+                                    }
+
+                                    // Loupe carries the same registration brackets as the target
+                                    ViewfinderBrackets {
+                                        anchors.fill: parent
+                                        anchors.margins: 4
+                                        tone: cardItem.accent
+                                        keyline: root.keylineColor
+                                        arm: 9
+                                        stroke: 1.5
                                     }
                                 }
                             }
@@ -1437,33 +1510,38 @@ ShellRoot {
                 // Soft ambient shadow
                 Rectangle {
                     anchors.fill: parent
-                    anchors.leftMargin: 2
-                    anchors.topMargin: 6
-                    anchors.rightMargin: -2
-                    anchors.bottomMargin: -6
-                    radius: 17
-                    color: "#6604070e"
+                    anchors.margins: -4
+                    anchors.topMargin: -1
+                    anchors.bottomMargin: -9
+                    radius: 8
+                    color: "#1F0A1220"
                 }
-
-                // Subtle phase glow ring
                 Rectangle {
                     anchors.fill: parent
                     anchors.margins: -1
-                    radius: 17
-                    color: "transparent"
-                    border.color: Qt.rgba(root.phaseColor.r, root.phaseColor.g, root.phaseColor.b, 0.22)
-                    border.width: 1
+                    anchors.bottomMargin: -4
+                    radius: 5
+                    color: "#400A1220"
                 }
 
-                // Main glass capsule surface
+                // Instrument surface: cobalt-slate ground, 1px hairline, phase datum on top
                 Rectangle {
                     id: capSurface
                     anchors.fill: parent
-                    radius: 16
-                    color: "#e80d111a"
-                    border.color: Qt.rgba(root.phaseColor.r, root.phaseColor.g, root.phaseColor.b, 0.58)
-                    border.width: 1.2
+                    radius: 4
+                    color: root.groundColor
+                    border.color: root.hairlineColor
+                    border.width: 1
                     clip: true
+
+                    Rectangle {
+                        anchors.left: parent.left
+                        anchors.right: parent.right
+                        anchors.top: parent.top
+                        height: 2
+                        color: root.phaseColor
+                        Behavior on color { ColorAnimation { duration: 160; easing.type: Easing.OutCubic } }
+                    }
 
                     Column {
                         id: capContentCol
@@ -1493,9 +1571,9 @@ ShellRoot {
                                 Rectangle {
                                     height: 20
                                     width: Math.min(130, rFromLbl.implicitWidth + 12)
-                                    radius: 6
-                                    color: Qt.rgba(0.49, 0.81, 1.0, 0.14)
-                                    border.color: Qt.rgba(0.49, 0.81, 1.0, 0.45)
+                                    radius: 2
+                                    color: root.wellColor
+                                    border.color: Qt.rgba(0.23, 0.45, 0.83, 0.80)
                                     border.width: 1
                                     anchors.verticalCenter: parent.verticalCenter
 
@@ -1504,7 +1582,7 @@ ShellRoot {
                                         anchors.centerIn: parent
                                         textFormat: Text.PlainText
                                         text: root.activityRouteFrom
-                                        color: "#bae6fd"
+                                        color: root.inkColor
                                         font.pixelSize: 11
                                         font.bold: true
                                         elide: Text.ElideRight
@@ -1515,7 +1593,7 @@ ShellRoot {
                                 Text {
                                     textFormat: Text.PlainText
                                     text: "›"
-                                    color: "#64748b"
+                                    color: root.inkDim
                                     font.pixelSize: 12
                                     font.bold: true
                                     anchors.verticalCenter: parent.verticalCenter
@@ -1525,7 +1603,7 @@ ShellRoot {
                                 Text {
                                     textFormat: Text.PlainText
                                     text: root.activityRouteCurrent
-                                    color: "#e2e8f0"
+                                    color: root.inkColor
                                     font.pixelSize: 11
                                     font.bold: true
                                     elide: Text.ElideRight
@@ -1537,7 +1615,7 @@ ShellRoot {
                                 Text {
                                     textFormat: Text.PlainText
                                     text: "──▶"
-                                    color: root.phaseColor
+                                    color: root.readableTone(root.phaseColor)
                                     font.pixelSize: 11
                                     font.bold: true
                                     anchors.verticalCenter: parent.verticalCenter
@@ -1546,9 +1624,9 @@ ShellRoot {
                                 Rectangle {
                                     height: 20
                                     width: Math.min(140, rToLbl.implicitWidth + 12)
-                                    radius: 6
-                                    color: Qt.rgba(0.06, 0.72, 0.50, 0.16)
-                                    border.color: Qt.rgba(0.06, 0.72, 0.50, 0.50)
+                                    radius: 2
+                                    color: Qt.rgba(0.08, 0.50, 0.36, 0.22)
+                                    border.color: Qt.rgba(0.08, 0.50, 0.36, 0.95)
                                     border.width: 1
                                     anchors.verticalCenter: parent.verticalCenter
 
@@ -1556,8 +1634,8 @@ ShellRoot {
                                         id: rToLbl
                                         anchors.centerIn: parent
                                         textFormat: Text.PlainText
-                                        text: "🎯 " + root.activityRouteTo
-                                        color: "#6ee7b7"
+                                        text: root.activityRouteTo
+                                        color: root.inkColor
                                         font.pixelSize: 11
                                         font.bold: true
                                         elide: Text.ElideRight
@@ -1573,9 +1651,9 @@ ShellRoot {
                                 anchors.verticalCenter: parent.verticalCenter
                                 height: 18
                                 width: rBudLbl.implicitWidth + 10
-                                radius: 6
-                                color: "#152136"
-                                border.color: "#2b3d5c"
+                                radius: 2
+                                color: root.wellColor
+                                border.color: root.hairlineColor
                                 border.width: 1
 
                                 Text {
@@ -1583,9 +1661,10 @@ ShellRoot {
                                     anchors.centerIn: parent
                                     textFormat: Text.PlainText
                                     text: root.activityBudgetPillText
-                                    color: "#93c5fd"
+                                    color: root.inkMuted
                                     font.pixelSize: 10
-                                    font.bold: true
+                                    font.weight: Font.DemiBold
+                                    font.features: { "tnum": 1 }
                                 }
                             }
                         }
@@ -1610,10 +1689,11 @@ ShellRoot {
                                     // Subtle ring track
                                     Rectangle {
                                         anchors.fill: parent
-                                        radius: 10
-                                        color: Qt.rgba(root.phaseColor.r, root.phaseColor.g, root.phaseColor.b, 0.14)
-                                        border.color: Qt.rgba(root.phaseColor.r, root.phaseColor.g, root.phaseColor.b, 0.28)
-                                        border.width: 1.5
+                                        anchors.margins: 2
+                                        radius: width / 2
+                                        color: "transparent"
+                                        border.color: root.hairlineColor
+                                        border.width: 1
                                     }
 
                                     // Crisp rotating arc
@@ -1629,10 +1709,10 @@ ShellRoot {
                                             ctx.clearRect(0, 0, width, height)
                                             var c = root.phaseColor
                                             ctx.beginPath()
-                                            ctx.arc(width / 2, height / 2, 7.5, -Math.PI * 0.5, Math.PI * 0.9, false)
-                                            ctx.strokeStyle = Qt.rgba(c.r, c.g, c.b, 1.0)
-                                            ctx.lineWidth = 2.4
-                                            ctx.lineCap = "round"
+                                            ctx.arc(width / 2, height / 2, 7.5, -Math.PI * 0.5, Math.PI * 0.6, false)
+                                            ctx.strokeStyle = root.readableTone(c)
+                                            ctx.lineWidth = 2
+                                            ctx.lineCap = "butt"
                                             ctx.stroke()
                                         }
 
@@ -1650,8 +1730,8 @@ ShellRoot {
                                         anchors.centerIn: parent
                                         spacing: 3
                                         visible: !root.activityBusy && (root.paused || root.effectivePhase === "paused")
-                                        Rectangle { width: 2.5; height: 8; radius: 1; color: root.phaseColor }
-                                        Rectangle { width: 2.5; height: 8; radius: 1; color: root.phaseColor }
+                                        Rectangle { width: 2.5; height: 8; color: root.readableTone(root.phaseColor) }
+                                        Rectangle { width: 2.5; height: 8; color: root.readableTone(root.phaseColor) }
                                     }
 
                                     // Done checkmark glyph
@@ -1660,7 +1740,7 @@ ShellRoot {
                                         visible: !root.activityBusy && (root.effectivePhase === "done" || root.effectivePhase === "success")
                                         textFormat: Text.PlainText
                                         text: "✓"
-                                        color: root.phaseColor
+                                        color: root.readableTone(root.phaseColor)
                                         font.pixelSize: 12
                                         font.bold: true
                                     }
@@ -1671,7 +1751,7 @@ ShellRoot {
                                         visible: !root.activityBusy && (root.effectivePhase === "error" || root.effectivePhase === "failed")
                                         textFormat: Text.PlainText
                                         text: "!"
-                                        color: root.phaseColor
+                                        color: root.readableTone(root.phaseColor)
                                         font.pixelSize: 12
                                         font.bold: true
                                     }
@@ -1686,10 +1766,9 @@ ShellRoot {
                                             root.effectivePhase !== "success" &&
                                             root.effectivePhase !== "error" &&
                                             root.effectivePhase !== "failed"
-                                        width: 7
-                                        height: 7
-                                        radius: 3.5
-                                        color: root.phaseColor
+                                        width: 6
+                                        height: 6
+                                        color: root.readableTone(root.phaseColor)
                                     }
                                 }
 
@@ -1698,9 +1777,9 @@ ShellRoot {
                                     visible: root.activityAgentName.length > 0
                                     height: 20
                                     width: Math.min(138, agentPillRow.implicitWidth + 14)
-                                    radius: 10
-                                    color: Qt.rgba(root.activityAgentColor.r, root.activityAgentColor.g, root.activityAgentColor.b, 0.17)
-                                    border.color: Qt.rgba(root.activityAgentColor.r, root.activityAgentColor.g, root.activityAgentColor.b, 0.48)
+                                    radius: 2
+                                    color: root.wellColor
+                                    border.color: root.hairlineColor
                                     border.width: 1
                                     anchors.verticalCenter: parent.verticalCenter
 
@@ -1712,7 +1791,6 @@ ShellRoot {
                                         Rectangle {
                                             width: 6
                                             height: 6
-                                            radius: 3
                                             color: root.activityAgentColor
                                             anchors.verticalCenter: parent.verticalCenter
                                         }
@@ -1721,9 +1799,9 @@ ShellRoot {
                                             id: agentNameLbl
                                             textFormat: Text.PlainText
                                             text: root.activityAgentName
-                                            color: "#f4f7fc"
+                                            color: root.inkColor
                                             font.pixelSize: 11
-                                            font.bold: true
+                                            font.weight: Font.DemiBold
                                             elide: Text.ElideRight
                                             width: Math.min(agentNameMetrics.advanceWidth, 108)
                                             anchors.verticalCenter: parent.verticalCenter
@@ -1741,9 +1819,9 @@ ShellRoot {
                                 Text {
                                     textFormat: Text.PlainText
                                     text: root.activityPhaseText
-                                    color: root.phaseColor
+                                    color: root.readableTone(root.phaseColor)
                                     font.pixelSize: 12
-                                    font.bold: true
+                                    font.weight: Font.DemiBold
                                     anchors.verticalCenter: parent.verticalCenter
                                 }
 
@@ -1752,9 +1830,9 @@ ShellRoot {
                                     visible: root.activityConfText.length > 0
                                     height: 18
                                     width: confLbl.implicitWidth + 10
-                                    radius: 6
-                                    color: Qt.rgba(root.activityConfColor.r, root.activityConfColor.g, root.activityConfColor.b, 0.16)
-                                    border.color: Qt.rgba(root.activityConfColor.r, root.activityConfColor.g, root.activityConfColor.b, 0.42)
+                                    radius: 2
+                                    color: Qt.rgba(root.activityConfColor.r, root.activityConfColor.g, root.activityConfColor.b, 0.18)
+                                    border.color: Qt.rgba(root.activityConfColor.r, root.activityConfColor.g, root.activityConfColor.b, 0.80)
                                     border.width: 1
                                     anchors.verticalCenter: parent.verticalCenter
 
@@ -1763,9 +1841,10 @@ ShellRoot {
                                         anchors.centerIn: parent
                                         textFormat: Text.PlainText
                                         text: root.activityConfText
-                                        color: root.activityConfColor
+                                        color: root.readableTone(root.activityConfColor)
                                         font.pixelSize: 10
-                                        font.bold: true
+                                        font.weight: Font.DemiBold
+                                        font.features: { "tnum": 1 }
                                     }
                                 }
 
@@ -1774,9 +1853,9 @@ ShellRoot {
                                     visible: root.activityLatText.length > 0
                                     height: 18
                                     width: latLbl.implicitWidth + 10
-                                    radius: 6
-                                    color: "#182235"
-                                    border.color: "#2b3854"
+                                    radius: 2
+                                    color: root.wellColor
+                                    border.color: root.hairlineColor
                                     border.width: 1
                                     anchors.verticalCenter: parent.verticalCenter
 
@@ -1785,8 +1864,9 @@ ShellRoot {
                                         anchors.centerIn: parent
                                         textFormat: Text.PlainText
                                         text: root.activityLatText
-                                        color: "#a9b1d6"
+                                        color: root.inkMuted
                                         font.pixelSize: 10
+                                        font.features: { "tnum": 1 }
                                     }
                                 }
 
@@ -1795,9 +1875,9 @@ ShellRoot {
                                     visible: root.activityElapsedText.length > 0
                                     textFormat: Text.PlainText
                                     text: root.activityElapsedText
-                                    color: "#94a3b8"
+                                    color: root.inkDim
                                     font.pixelSize: 11
-                                    font.family: "monospace"
+                                    font.features: { "tnum": 1 }
                                     anchors.verticalCenter: parent.verticalCenter
                                 }
 
@@ -1806,9 +1886,9 @@ ShellRoot {
                                     visible: root.activityStepText.length > 0
                                     height: 19
                                     width: stepLbl.implicitWidth + 12
-                                    radius: 7
-                                    color: "#1a2338"
-                                    border.color: "#33415c"
+                                    radius: 2
+                                    color: root.wellColor
+                                    border.color: root.hairlineColor
                                     border.width: 1
                                     anchors.verticalCenter: parent.verticalCenter
 
@@ -1817,9 +1897,10 @@ ShellRoot {
                                         anchors.centerIn: parent
                                         textFormat: Text.PlainText
                                         text: root.activityStepText
-                                        color: "#cbd5e1"
+                                        color: root.inkColor
                                         font.pixelSize: 11
-                                        font.bold: true
+                                        font.weight: Font.DemiBold
+                                        font.features: { "tnum": 1 }
                                     }
                                 }
                             }
@@ -1831,7 +1912,7 @@ ShellRoot {
                             width: parent.width
                             textFormat: Text.PlainText
                             text: root.activityDetailText
-                            color: "#eef2ff"
+                            color: root.inkColor
                             font.pixelSize: 13
                             font.weight: Font.DemiBold
                             maximumLineCount: 1
@@ -1844,7 +1925,7 @@ ShellRoot {
                             width: parent.width
                             textFormat: Text.PlainText
                             text: root.activityGoalText
-                            color: "#8b9bbf"
+                            color: root.inkDim
                             font.pixelSize: 11
                             maximumLineCount: 1
                             elide: Text.ElideRight
@@ -1864,7 +1945,7 @@ ShellRoot {
                                 anchors.verticalCenter: parent.verticalCenter
                                 textFormat: Text.PlainText
                                 text: root.activityBreadcrumbsText
-                                color: "#9aa8c7"
+                                color: root.inkMuted
                                 font.pixelSize: 11
                                 maximumLineCount: 1
                                 elide: Text.ElideMiddle
@@ -1877,9 +1958,9 @@ ShellRoot {
                                 anchors.verticalCenter: parent.verticalCenter
                                 height: 17
                                 width: Math.min(200, metricsTextMetric.advanceWidth + 14)
-                                radius: 6
-                                color: "#151d2e"
-                                border.color: "#2b3854"
+                                radius: 2
+                                color: root.wellColor
+                                border.color: root.hairlineColor
                                 border.width: 1
 
                                 Text {
@@ -1887,9 +1968,10 @@ ShellRoot {
                                     anchors.centerIn: parent
                                     textFormat: Text.PlainText
                                     text: root.activityMetricsText
-                                    color: "#7dcfff"
+                                    color: root.readableTone(root.cobaltColor)
                                     font.pixelSize: 10
-                                    font.bold: true
+                                    font.weight: Font.DemiBold
+                                    font.features: { "tnum": 1 }
                                     elide: Text.ElideRight
                                     width: Math.min(metricsTextMetric.advanceWidth, 186)
 
@@ -1918,14 +2000,13 @@ ShellRoot {
                                     readonly property string stKey: root.stepStatusKey(modelData)
                                     readonly property bool isStepActive: stKey === "active"
                                     width: isStepActive ? 22 : 12
-                                    height: 5
-                                    radius: 2.5
+                                    height: 4
                                     anchors.verticalCenter: parent.verticalCenter
                                     color: {
-                                        if (stKey === "done") return "#10b981"
-                                        if (stKey === "active") return "#7dcfff"
-                                        if (stKey === "error") return "#f7768e"
-                                        return "#2b3854"
+                                        if (stKey === "done") return root.emeraldColor
+                                        if (stKey === "active") return root.cobaltColor
+                                        if (stKey === "error") return root.vermilionColor
+                                        return root.hairlineColor
                                     }
                                     property real pulseVal: 1.0
                                     opacity: (isStepActive && root.activityBusy) ? pulseVal : 1.0
@@ -1952,9 +2033,8 @@ ShellRoot {
                         anchors.leftMargin: 14
                         anchors.rightMargin: 14
                         anchors.bottomMargin: 4
-                        height: 3
-                        radius: 1.5
-                        color: "#1e273c"
+                        height: 2
+                        color: root.hairlineColor
                         clip: true
 
                         // Determinate progress fill
@@ -1963,7 +2043,6 @@ ShellRoot {
                             anchors.left: parent.left
                             anchors.top: parent.top
                             anchors.bottom: parent.bottom
-                            radius: 1.5
                             width: parent.width * root.activityProgress
                             color: root.phaseColor
                             Behavior on width { NumberAnimation { duration: 220; easing.type: Easing.OutCubic } }
@@ -1975,14 +2054,12 @@ ShellRoot {
                             visible: !root.hasKnownProgress && root.activityBusy
                             width: Math.max(44, parent.width * 0.28)
                             height: parent.height
-                            radius: 1.5
                             x: -width
                             gradient: Gradient {
                                 orientation: Gradient.Horizontal
                                 GradientStop { position: 0.0; color: "transparent" }
-                                GradientStop { position: 0.35; color: root.phaseColor }
-                                GradientStop { position: 0.50; color: "#ffffff" }
-                                GradientStop { position: 0.65; color: root.phaseColor }
+                                GradientStop { position: 0.30; color: root.phaseColor }
+                                GradientStop { position: 0.70; color: root.phaseColor }
                                 GradientStop { position: 1.0; color: "transparent" }
                             }
 
@@ -2046,27 +2123,25 @@ ShellRoot {
 
                 Rectangle {
                     anchors.fill: parent
-                    anchors.leftMargin: 1
-                    anchors.topMargin: 4
-                    anchors.rightMargin: -1
+                    anchors.margins: -1
                     anchors.bottomMargin: -4
-                    radius: 12
-                    color: "#5504070e"
+                    radius: 5
+                    color: "#400A1220"
                 }
 
                 Rectangle {
                     anchors.fill: parent
-                    radius: 11
-                    color: "#ee0d111a"
-                    border.color: Qt.rgba(root.toastColor.r, root.toastColor.g, root.toastColor.b, 0.5)
+                    radius: 4
+                    color: root.groundColor
+                    border.color: root.hairlineColor
                     border.width: 1
                     clip: true
 
                     Rectangle {
                         anchors.left: parent.left
+                        anchors.right: parent.right
                         anchors.top: parent.top
-                        anchors.bottom: parent.bottom
-                        width: 3.5
+                        height: 2
                         color: root.toastColor
                     }
 
@@ -2075,8 +2150,9 @@ ShellRoot {
                         anchors.left: parent.left
                         anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
-                        anchors.leftMargin: 13
-                        anchors.rightMargin: 11
+                        anchors.verticalCenterOffset: 1
+                        anchors.leftMargin: 12
+                        anchors.rightMargin: 12
                         spacing: 7
 
                         Text {
@@ -2084,7 +2160,7 @@ ShellRoot {
                             visible: root.toastIcon.length > 0
                             textFormat: Text.PlainText
                             text: root.toastIcon
-                            color: root.toastColor
+                            color: root.readableTone(root.toastColor)
                             font.pixelSize: 13
                             anchors.verticalCenter: parent.verticalCenter
                         }
@@ -2093,9 +2169,9 @@ ShellRoot {
                             id: toastTitleLbl
                             textFormat: Text.PlainText
                             text: root.toastTitle
-                            color: "#f4f7fc"
+                            color: root.inkColor
                             font.pixelSize: 12
-                            font.bold: true
+                            font.weight: Font.DemiBold
                             maximumLineCount: 1
                             elide: Text.ElideRight
                             width: Math.min(toastTitleMetrics.advanceWidth, toastDetailLbl.visible ? 250 : (toastCardWrap.width - 28))
@@ -2104,10 +2180,9 @@ ShellRoot {
 
                         Rectangle {
                             visible: toastDetailLbl.visible
-                            width: 3
-                            height: 3
-                            radius: 1.5
-                            color: "#565f89"
+                            width: 1
+                            height: 10
+                            color: root.hairlineColor
                             anchors.verticalCenter: parent.verticalCenter
                         }
 
@@ -2116,7 +2191,7 @@ ShellRoot {
                             visible: root.toastDetail.length > 0
                             textFormat: Text.PlainText
                             text: root.toastDetail
-                            color: "#a9b1d6"
+                            color: root.inkMuted
                             font.pixelSize: 11
                             maximumLineCount: 1
                             elide: Text.ElideRight
@@ -2141,36 +2216,45 @@ ShellRoot {
                     x: root.rippleX
                     y: root.rippleY
 
-                    Rectangle {
+                    // Viewfinder focus-lock: brackets snap in onto the click point,
+                    // then release. Hairline frame fades with them.
+                    ViewfinderBrackets {
                         id: rippleRing
                         anchors.centerIn: parent
-                        width: 18
-                        height: 18
-                        radius: width / 2
-                        color: "transparent"
-                        border.color: root.rippleColor
-                        border.width: 3
-                        opacity: 0.95
+                        width: 24
+                        height: 24
+                        tone: root.rippleColor
+                        keyline: root.keylineColor
+                        arm: 9
+                        stroke: 2
+                        frameAlpha: 0.45
+                        opacity: 0.0
                     }
 
-                    Rectangle {
+                    // Centre reticle: 1px cross + square pip
+                    Item {
                         id: rippleDot
                         anchors.centerIn: parent
-                        width: 8
-                        height: 8
-                        radius: 4
-                        color: "#ffffff"
-                        border.color: root.rippleColor
-                        border.width: 2
+                        width: 14
+                        height: 14
                         opacity: rippleRing.opacity
+                        Rectangle { x: 0; y: 6.5; width: 4; height: 1; color: root.inkColor }
+                        Rectangle { x: 10; y: 6.5; width: 4; height: 1; color: root.inkColor }
+                        Rectangle { x: 6.5; y: 0; width: 1; height: 4; color: root.inkColor }
+                        Rectangle { x: 6.5; y: 10; width: 1; height: 4; color: root.inkColor }
+                        Rectangle { anchors.centerIn: parent; width: 4; height: 4; color: root.rippleColor; border.color: root.keylineColor; border.width: 1 }
                     }
 
                     ParallelAnimation {
                         id: rippleAnim
                         onStopped: root.rippleActive = false
-                        NumberAnimation { target: rippleRing; property: "width"; from: 14; to: 74; duration: 420; easing.type: Easing.OutCubic }
-                        NumberAnimation { target: rippleRing; property: "height"; from: 14; to: 74; duration: 420; easing.type: Easing.OutCubic }
-                        NumberAnimation { target: rippleRing; property: "opacity"; from: 0.95; to: 0.0; duration: 420; easing.type: Easing.OutQuad }
+                        NumberAnimation { target: rippleRing; property: "width"; from: 64; to: 26; duration: 300; easing.type: Easing.OutExpo }
+                        NumberAnimation { target: rippleRing; property: "height"; from: 64; to: 26; duration: 300; easing.type: Easing.OutExpo }
+                        SequentialAnimation {
+                            NumberAnimation { target: rippleRing; property: "opacity"; from: 0.0; to: 1.0; duration: 70; easing.type: Easing.OutCubic }
+                            PauseAnimation { duration: 170 }
+                            NumberAnimation { target: rippleRing; property: "opacity"; from: 1.0; to: 0.0; duration: 180; easing.type: Easing.OutCubic }
+                        }
                     }
                 }
 
@@ -2182,7 +2266,7 @@ ShellRoot {
                     property real tagOpacity: 0.0
                     readonly property color rippleClr: root.rippleColor
                     readonly property string rConfText: root.formatConfidence(root.rippleConfidence)
-                    readonly property color rConfColor: root.safeColor(root.confidenceColorHex(root.rippleConfidence), "#10b981")
+                    readonly property color rConfColor: root.safeColor(root.confidenceColorHex(root.rippleConfidence), "#15805B")
                     readonly property string rLatText: root.formatLatency(root.rippleLatencyMs)
 
                     width: Math.min(310, rippleTagRow.implicitWidth + 18)
@@ -2209,19 +2293,17 @@ ShellRoot {
 
                     Rectangle {
                         anchors.fill: parent
-                        anchors.leftMargin: 1
-                        anchors.topMargin: 3
-                        anchors.rightMargin: -1
-                        anchors.bottomMargin: -3
-                        radius: 9
-                        color: "#5504070e"
+                        anchors.margins: -1
+                        anchors.bottomMargin: -4
+                        radius: 5
+                        color: "#400A1220"
                     }
 
                     Rectangle {
                         anchors.fill: parent
-                        radius: 9
-                        color: "#ee0d111a"
-                        border.color: Qt.rgba(rippleTag.rippleClr.r, rippleTag.rippleClr.g, rippleTag.rippleClr.b, 0.72)
+                        radius: 3
+                        color: root.groundColor
+                        border.color: root.hairlineColor
                         border.width: 1
 
                         Row {
@@ -2232,7 +2314,6 @@ ShellRoot {
                             Rectangle {
                                 width: 6
                                 height: 6
-                                radius: 3
                                 color: root.rippleColor
                                 anchors.verticalCenter: parent.verticalCenter
                             }
@@ -2241,9 +2322,9 @@ ShellRoot {
                                 id: rippleTagLbl
                                 textFormat: Text.PlainText
                                 text: root.rippleLabel
-                                color: "#f4f7fc"
+                                color: root.inkColor
                                 font.pixelSize: 12
-                                font.bold: true
+                                font.weight: Font.DemiBold
                                 elide: Text.ElideRight
                                 width: Math.min(rippleLblMetrics.advanceWidth, 200)
                                 anchors.verticalCenter: parent.verticalCenter
@@ -2259,9 +2340,9 @@ ShellRoot {
                                 visible: rippleTag.rConfText.length > 0
                                 height: 16
                                 width: rConfLbl.implicitWidth + 8
-                                radius: 5
+                                radius: 2
                                 color: Qt.rgba(rippleTag.rConfColor.r, rippleTag.rConfColor.g, rippleTag.rConfColor.b, 0.18)
-                                border.color: Qt.rgba(rippleTag.rConfColor.r, rippleTag.rConfColor.g, rippleTag.rConfColor.b, 0.45)
+                                border.color: Qt.rgba(rippleTag.rConfColor.r, rippleTag.rConfColor.g, rippleTag.rConfColor.b, 0.80)
                                 border.width: 1
                                 anchors.verticalCenter: parent.verticalCenter
 
@@ -2270,9 +2351,10 @@ ShellRoot {
                                     anchors.centerIn: parent
                                     textFormat: Text.PlainText
                                     text: rippleTag.rConfText
-                                    color: rippleTag.rConfColor
+                                    color: root.readableTone(rippleTag.rConfColor)
                                     font.pixelSize: 10
-                                    font.bold: true
+                                    font.weight: Font.DemiBold
+                                    font.features: { "tnum": 1 }
                                 }
                             }
 
@@ -2280,8 +2362,9 @@ ShellRoot {
                                 visible: rippleTag.rLatText.length > 0
                                 textFormat: Text.PlainText
                                 text: rippleTag.rLatText
-                                color: "#94a3b8"
+                                color: root.inkDim
                                 font.pixelSize: 10
+                                font.features: { "tnum": 1 }
                                 anchors.verticalCenter: parent.verticalCenter
                             }
                         }

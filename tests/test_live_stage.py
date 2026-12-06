@@ -386,7 +386,7 @@ def test_comparison_matrix_aligns_columns_around_divider(
     assert divider["x"] == center_x
     assert divider["type"] == "line"
     assert divider["strokeStyle"] == "dashed"
-    assert divider["strokeColor"] == "#cbd5e1"
+    assert divider["strokeColor"] == "#a7aea6"
     assert divider["points"] == [[0, 0], [0, divider["height"]]]
 
     boxes = [e for e in elements if e["type"] == "rectangle"]
