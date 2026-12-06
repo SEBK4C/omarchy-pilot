@@ -38,6 +38,7 @@ import atexit
 import contextlib
 import difflib
 import json
+import math
 import os
 import re
 import shutil
@@ -69,6 +70,7 @@ __all__ = [
     "click_ref",
     "type_ref",
     "resolve_ref",
+    "re_resolve_node",
     "normalize_role",
     "extract_dom_injection_surfaces",
     "screen_cdp_page",
@@ -1832,25 +1834,533 @@ def _lookup(snapshot: AXSnapshot, ref: str) -> AXNode:
     return node
 
 
+def _is_stale_node_error(exc: Any) -> bool:
+    """Return True when a CDP error indicates a detached/stale/unrendered DOM node."""
+    if not isinstance(exc, Exception):
+        return False
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in (
+            "no node with given id",
+            "could not find node with given id",
+            "node with given id",
+            "node is detached",
+            "detached from document",
+            "could not compute box model",
+            "does not belong to the document",
+            "execution context was destroyed",
+            "cannot find context with specified id",
+            "frame was detached",
+        )
+    )
+
+
+def _node_frame_id(node: AXNode, snapshot: AXSnapshot | None = None) -> str:
+    """Extract child ``frame_id`` from ``node.key`` (empty string for main document)."""
+    key = node.key or ""
+    if not (key.startswith("cdp:") or key.startswith("cdpax:")):
+        return ""
+    parts = key.split(":")
+    if len(parts) <= 2:
+        return ""
+    mid = parts[1:-1]
+    if len(mid) >= 2:
+        return mid[1]
+    snap_tid = str((snapshot.meta or {}).get("target_id") or "") if snapshot is not None else ""
+    if snap_tid:
+        return "" if mid[0] == snap_tid else mid[0]
+    return mid[0]
+
+
+_DYNAMIC_BADGE_RE = re.compile(
+    r"(?:\(\s*\d+\s*\)|\[\s*\d+\s*\]|\s*[·•|]\s*\d+\b|\b\d{1,2}:\d{2}(?::\d{2})?\b|\b\d+\s*(?:ms|sec|s)\b)",
+    re.I,
+)
+
+
+def _norm_ax_text(text: Any) -> str:
+    return _clean(text, 240).lower().strip()
+
+
+def _strip_dynamic_badge(norm_text: str) -> str:
+    """Strip live counter/timer badges like ``(3)``, ``[4]``, ``· 12``, ``14:22``, ``5s`` without touching item IDs."""
+    if not norm_text:
+        return ""
+    stripped = _DYNAMIC_BADGE_RE.sub(" ", norm_text)
+    return " ".join(stripped.split()).strip(" ·•|-–—:")
+
+
+def _frame_neighborhood(
+    nodes: Sequence[AXNode],
+    idx: int,
+    freq: dict[tuple[str, str], int],
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]], tuple[str, str] | None]:
+    """Compute local preceding/following AX anchors and closest distinctive preceding anchor."""
+    prev_win: list[tuple[str, str]] = []
+    distinctive_prev: tuple[str, str] | None = None
+    for j in range(idx - 1, max(-1, idx - 7), -1):
+        nm = _norm_ax_text(nodes[j].name)
+        if not nm:
+            continue
+        core = _strip_dynamic_badge(nm) or nm
+        sig = (normalize_role(nodes[j].role), core)
+        prev_win.append(sig)
+        if distinctive_prev is None and freq.get(sig, 0) == 1:
+            distinctive_prev = sig
+        if len(prev_win) >= 4:
+            break
+
+    next_win: list[tuple[str, str]] = []
+    for j in range(idx + 1, min(len(nodes), idx + 5)):
+        nm = _norm_ax_text(nodes[j].name)
+        if not nm:
+            continue
+        core = _strip_dynamic_badge(nm) or nm
+        next_win.append((normalize_role(nodes[j].role), core))
+        if len(next_win) >= 2:
+            break
+
+    return prev_win, next_win, distinctive_prev
+
+
+def re_resolve_node(
+    snapshot: AXSnapshot,
+    target: AXNode,
+    fresh: AXSnapshot,
+) -> tuple[AXNode | None, float, str]:
+    """Re-resolve a stale ``target`` from ``snapshot`` onto its live counterpart in ``fresh``.
+
+    Uses strict role/frame scoping, exact-or-dynamic-badge label matching, local AX neighborhood
+    anchoring (disambiguating identical duplicate sibling controls even across row prepends and
+    layout shifts), and gentle depth/spatial tiebreakers. Refuses to guess unrelated controls or
+    wrong rows when the target genuinely disappeared.
+    """
+    orig_role = normalize_role(target.role)
+    orig_name = _norm_ax_text(target.name)
+    orig_core = _strip_dynamic_badge(orig_name)
+    orig_desc = _norm_ax_text(target.description)
+    orig_frame = _node_frame_id(target, snapshot)
+    orig_in_iframe = bool(orig_frame)
+
+    # Restrict neighborhood & occurrence statistics to the target's own frame scope.
+    orig_frame_nodes = [
+        n for n in snapshot.nodes if bool(_node_frame_id(n, snapshot)) == orig_in_iframe and (not orig_in_iframe or _node_frame_id(n, snapshot) == orig_frame)
+    ]
+    if not orig_frame_nodes:
+        orig_frame_nodes = list(snapshot.nodes)
+    orig_pos = next((i for i, n in enumerate(orig_frame_nodes) if n.ref == target.ref), -1)
+    if orig_pos < 0:
+        orig_pos = next((i for i, n in enumerate(orig_frame_nodes) if n.key and n.key == target.key), -1)
+
+    orig_freq: dict[tuple[str, str], int] = {}
+    for n in orig_frame_nodes:
+        nm = _norm_ax_text(n.name)
+        if nm:
+            sig = (normalize_role(n.role), _strip_dynamic_badge(nm) or nm)
+            orig_freq[sig] = orig_freq.get(sig, 0) + 1
+
+    orig_prev, orig_next, orig_dist_prev = (
+        _frame_neighborhood(orig_frame_nodes, orig_pos, orig_freq) if orig_pos >= 0 else ([], [], None)
+    )
+
+    same_label_orig = [
+        n for n in orig_frame_nodes if normalize_role(n.role) == orig_role and _norm_ax_text(n.name) == orig_name
+    ]
+    orig_count = max(1, len(same_label_orig))
+    orig_nth = next((i for i, n in enumerate(same_label_orig) if n.ref == target.ref), 0)
+
+    # Partition fresh nodes by frame scope; allow remounted child iframes (new frameId) if exact frameId is gone.
+    if orig_in_iframe:
+        fresh_exact_frame = [n for n in fresh.nodes if _node_frame_id(n, fresh) == orig_frame]
+        fresh_pool = fresh_exact_frame if fresh_exact_frame else [n for n in fresh.nodes if _node_frame_id(n, fresh)]
+    else:
+        fresh_pool = [n for n in fresh.nodes if not _node_frame_id(n, fresh)]
+
+    if not fresh_pool:
+        return None, 0.0, "no_frame_candidates"
+
+    fresh_freq: dict[tuple[str, str], int] = {}
+    for n in fresh_pool:
+        nm = _norm_ax_text(n.name)
+        if nm:
+            sig = (normalize_role(n.role), _strip_dynamic_badge(nm) or nm)
+            fresh_freq[sig] = fresh_freq.get(sig, 0) + 1
+
+    nameless_same_role_fresh = sum(
+        1 for n in fresh_pool if normalize_role(n.role) == orig_role and not _norm_ax_text(n.name)
+    )
+
+    # First pass: strict role + identity tier filter
+    prelim: list[tuple[int, AXNode, float, str]] = []
+    for idx, cand in enumerate(fresh_pool):
+        c_role = normalize_role(cand.role)
+        if c_role == orig_role:
+            role_pen = 0.0
+        elif orig_role in _TEXT_INPUT_ROLES and c_role in _TEXT_INPUT_ROLES:
+            role_pen = -0.05
+        else:
+            continue
+
+        c_name = _norm_ax_text(cand.name)
+        c_core = _strip_dynamic_badge(c_name)
+        c_desc = _norm_ax_text(cand.description)
+
+        if orig_name:
+            if c_name == orig_name:
+                base, kind = 1.00, "exact_name"
+            elif (
+                orig_core
+                and len(re.sub(r"[^a-z0-9]", "", orig_core)) >= 3
+                and c_core == orig_core
+                and (orig_core != orig_name or c_core != c_name)
+            ):
+                base, kind = 0.90, "dynamic_badge"
+            else:
+                continue
+        else:
+            if c_name:
+                continue
+            if orig_desc and c_desc == orig_desc:
+                base, kind = 0.92, "exact_desc"
+            elif orig_count == 1 and nameless_same_role_fresh == 1:
+                base, kind = 0.82, "unique_role"
+            else:
+                base, kind = 0.72, "neighbor_nameless"
+
+        prelim.append((idx, cand, base + role_pen, kind))
+
+    if not prelim:
+        return None, 0.0, "no_matching_node"
+
+    # Prefer exact_name candidates over dynamic_badge when exact matches exist, unless duplicates require context.
+    has_exact = any(kind == "exact_name" for _, _, _, kind in prelim)
+    if has_exact and orig_count == 1:
+        exact_only = [p for p in prelim if p[3] == "exact_name"]
+        if exact_only:
+            prelim = exact_only
+
+    is_ambiguous = (orig_count > 1) or (len(prelim) > 1)
+
+    # Track nth occurrence among matching candidates in fresh_pool.
+    nth_counter: dict[tuple[str, str], int] = {}
+    scored: list[tuple[float, AXNode, str, bool]] = []
+    for idx, cand, base, kind in prelim:
+        c_role = normalize_role(cand.role)
+        c_name = _norm_ax_text(cand.name)
+        rk = (c_role, c_name)
+        c_nth = nth_counter.get(rk, 0)
+        nth_counter[rk] = c_nth + 1
+
+        score = base
+        if cand.key and target.key and cand.key == target.key and cand.backend_node_id == target.backend_node_id:
+            score += 0.25
+        if orig_in_iframe and _node_frame_id(cand, fresh) == orig_frame:
+            score += 0.08
+
+        c_desc = _norm_ax_text(cand.description)
+        if orig_desc and c_desc:
+            score += 0.12 if c_desc == orig_desc else -0.12
+
+        c_prev, c_next, c_dist_prev = _frame_neighborhood(fresh_pool, idx, fresh_freq)
+        anchor_contradicted = False
+        if orig_dist_prev is not None:
+            if orig_dist_prev in c_prev:
+                pos_in_prev = c_prev.index(orig_dist_prev)
+                score += 0.35 if pos_in_prev == 0 else max(0.22, 0.32 - 0.04 * pos_in_prev)
+            elif is_ambiguous and c_dist_prev is not None and c_dist_prev != orig_dist_prev:
+                score -= 0.50
+                anchor_contradicted = True
+
+        if orig_prev and c_prev and orig_prev[0] == c_prev[0]:
+            score += 0.15
+        if orig_next and c_next and orig_next[0] == c_next[0]:
+            score += 0.10
+
+        if c_nth == orig_nth:
+            score += 0.07
+        else:
+            score -= 0.015 * min(4, abs(c_nth - orig_nth))
+
+        if cand.depth == target.depth:
+            score += 0.03
+
+        if target.center and cand.center:
+            dist = math.hypot(cand.center[0] - target.center[0], cand.center[1] - target.center[1])
+            score += 0.05 * max(0.0, 1.0 - dist / 600.0)
+
+        if not cand.visible and "offscreen" not in cand.states:
+            score -= 0.25
+        elif cand.visible and target.visible:
+            score += 0.05
+
+        if cand.enabled == target.enabled:
+            score += 0.03
+
+        scored.append((score, cand, kind, anchor_contradicted))
+
+    scored.sort(key=lambda item: -item[0])
+    best_score, best_cand, best_kind, best_contradicted = scored[0]
+    if best_contradicted or best_score < 0.75:
+        return None, round(best_score, 3), "ambiguous_or_contradicted"
+    return best_cand, round(best_score, 3), best_kind
+
+
+def _boxmodel_center(
+    sess: Any,
+    backend_node_id: int,
+    *,
+    scroll: bool = True,
+) -> tuple[float, float] | Exception | None:
+    """Scroll ``backend_node_id`` into view (optional) and return live boxmodel center, Exception, or None."""
+    calls: list[tuple[str, dict[str, Any] | None]] = []
+    if scroll:
+        calls.append(("DOM.scrollIntoViewIfNeeded", {"backendNodeId": backend_node_id}))
+    calls.append(("DOM.getBoxModel", {"backendNodeId": backend_node_id}))
+    res = sess.call_many(calls, raise_errors=False)
+    box = res[-1]
+    if isinstance(box, dict) and box.get("model"):
+        quad = box["model"].get("content") or box["model"].get("border")
+        if quad and len(quad) >= 8:
+            xs, ys = quad[0::2], quad[1::2]
+            if max(xs) - min(xs) > 0 and max(ys) - min(ys) > 0:
+                return (sum(xs) / 4.0, sum(ys) / 4.0)
+    if isinstance(box, Exception):
+        return box
+    if scroll and isinstance(res[0], Exception):
+        return res[0]
+    return None
+
+
 def _live_center(sess: Any, node: AXNode, scroll: bool = True) -> tuple[float, float, str]:
     """Scroll into view if needed and re-measure, so we click where the element is *now*."""
     if node.backend_node_id:
-        calls: list[tuple[str, dict[str, Any] | None]] = []
-        if scroll:
-            calls.append(("DOM.scrollIntoViewIfNeeded", {"backendNodeId": node.backend_node_id}))
-        calls.append(("DOM.getBoxModel", {"backendNodeId": node.backend_node_id}))
-        res = sess.call_many(calls, raise_errors=False)
-        box = res[-1]
-        if isinstance(box, dict) and box.get("model"):
-            quad = box["model"].get("content") or box["model"].get("border")
-            if quad and len(quad) >= 8:
-                xs, ys = quad[0::2], quad[1::2]
-                if max(xs) - min(xs) > 0 and max(ys) - min(ys) > 0:
-                    return (sum(xs) / 4.0, sum(ys) / 4.0, "boxmodel")
+        bm = _boxmodel_center(sess, node.backend_node_id, scroll=scroll)
+        if isinstance(bm, tuple):
+            return (bm[0], bm[1], "boxmodel")
     if node.center is None:
         raise RuntimeError(f"ref {node.ref} has no bounding box (hidden or not rendered)")
     cx, cy = node.center
     return (float(cx), float(cy), "snapshot")
+
+
+def _acquire_live_target(
+    sess: Any,
+    snapshot: AXSnapshot,
+    node: AXNode,
+    *,
+    scroll: bool = True,
+    re_resolve: bool = True,
+    stale_retries: int = 5,
+    retry_delay_s: float = 0.08,
+    extractor: CDPAXExtractor | None = None,
+    screen_fn: Callable[[Any, AXSnapshot], AXSnapshot] | None = None,
+    force_re_resolve: bool = False,
+) -> dict[str, Any]:
+    """Resolve ``node`` to live coordinates, automatically re-resolving stale refs across SPA remounts.
+
+    Fast path (intact DOM node): runs only ``DOM.scrollIntoViewIfNeeded`` + ``DOM.getBoxModel``
+    (zero extra CDP round-trips). When the DOM node is detached/stale, re-extracts a fresh AX
+    snapshot (retrying across transient skeleton unmounts), re-matches via :func:`re_resolve_node`,
+    re-checks safety/enabled invariants, and measures fresh live boxmodel coordinates. Never
+    falls back to stale snapshot coordinates when a ``backend_node_id`` has vanished.
+    """
+    if not force_re_resolve:
+        if node.backend_node_id:
+            bm = _boxmodel_center(sess, node.backend_node_id, scroll=scroll)
+            if isinstance(bm, tuple):
+                return {
+                    "ok": True,
+                    "node": node,
+                    "x": bm[0],
+                    "y": bm[1],
+                    "point_source": "boxmodel",
+                    "re_resolved": False,
+                    "re_resolve_reason": "",
+                    "stale_attempts": 0,
+                    "fresh_snapshot": None,
+                }
+            if not re_resolve:
+                if node.center is None:
+                    raise RuntimeError(f"ref {node.ref} has no bounding box (hidden or not rendered)")
+                return {
+                    "ok": True,
+                    "node": node,
+                    "x": float(node.center[0]),
+                    "y": float(node.center[1]),
+                    "point_source": "snapshot",
+                    "re_resolved": False,
+                    "re_resolve_reason": "",
+                    "stale_attempts": 0,
+                    "fresh_snapshot": None,
+                }
+        else:
+            if node.center is None:
+                raise RuntimeError(f"ref {node.ref} has no bounding box (hidden or not rendered)")
+            return {
+                "ok": True,
+                "node": node,
+                "x": float(node.center[0]),
+                "y": float(node.center[1]),
+                "point_source": "snapshot",
+                "re_resolved": False,
+                "re_resolve_reason": "",
+                "stale_attempts": 0,
+                "fresh_snapshot": None,
+            }
+
+    # Cross-tab safety guard: never re-resolve a ref from Tab A onto Tab B's DOM.
+    snap_tid = str((snapshot.meta or {}).get("target_id") or "")
+    sess_tid = _target_id_of(sess)
+    if snap_tid and sess_tid and snap_tid != sess_tid:
+        return {
+            "ok": False,
+            "ref": node.ref,
+            "reason": "target_mismatch",
+            "role": node.role,
+            "name": _clean(node.name, 60),
+            "re_resolved": False,
+            "stale_attempts": 0,
+        }
+
+    ext = extractor if extractor is not None else CDPAXExtractor(stable_refs=False)
+    attempts = max(1, int(stale_retries))
+    last_reason = "stale_ref_not_found"
+    last_disabled_node: AXNode | None = None
+
+    for attempt in range(1, attempts + 1):
+        try:
+            fresh = ext.extract(sess)
+        except Exception as exc:  # noqa: BLE001
+            if _is_ws_closed_error(exc):
+                raise
+            if attempt < attempts and (_is_transient_nav_error(exc) or _is_stale_node_error(exc)):
+                time.sleep(min(0.1, retry_delay_s))
+                continue
+            raise
+
+        if screen_fn is not None:
+            fresh = screen_fn(sess, fresh)
+
+        cand, score, match_reason = re_resolve_node(snapshot, node, fresh)
+        if cand is None:
+            last_reason = "stale_ref_not_found"
+            if attempt < attempts:
+                time.sleep(retry_delay_s * min(2.0, 1.0 + 0.25 * (attempt - 1)))
+                continue
+            break
+
+        if _is_bot_gate(cand):
+            raise AXActionRefused(
+                f"refusing to touch bot challenge / CAPTCHA control {cand.ref} ({_clean(cand.name, 40)!r})"
+            )
+        if "quarantined" in cand.states:
+            raise AXActionRefused(
+                f"refusing to interact with prompt-injection quarantined control {cand.ref} ({_clean(cand.name, 40)!r})"
+            )
+        if not cand.enabled:
+            last_disabled_node = cand
+            last_reason = "disabled"
+            if attempt < attempts and node.enabled:
+                time.sleep(retry_delay_s)
+                continue
+            return {
+                "ok": False,
+                "ref": node.ref,
+                "resolved_ref": cand.ref,
+                "reason": "disabled",
+                "role": cand.role,
+                "name": _clean(cand.name, 60),
+                "re_resolved": True,
+                "re_resolve_reason": match_reason,
+                "stale_attempts": attempt,
+            }
+
+        if cand.backend_node_id:
+            bm = _boxmodel_center(sess, cand.backend_node_id, scroll=scroll)
+            if isinstance(bm, tuple):
+                return {
+                    "ok": True,
+                    "node": cand,
+                    "x": bm[0],
+                    "y": bm[1],
+                    "point_source": "re_resolved_boxmodel",
+                    "re_resolved": True,
+                    "re_resolve_reason": match_reason,
+                    "re_resolve_score": score,
+                    "stale_attempts": attempt,
+                    "fresh_snapshot": fresh,
+                }
+            # Node may have remounted again mid-extract; retry quickly!
+            if attempt < attempts:
+                time.sleep(0.02)
+                continue
+            # Last attempt: if same backendNodeId is still present in fresh snapshot with valid bbox
+            # and error wasn't an explicit detachment, allow fresh snapshot bbox fallback.
+            if (
+                cand.center is not None
+                and cand.backend_node_id == node.backend_node_id
+                and not (isinstance(bm, Exception) and ("detached" in str(bm).lower() or "no node" in str(bm).lower()))
+            ):
+                return {
+                    "ok": True,
+                    "node": cand,
+                    "x": float(cand.center[0]),
+                    "y": float(cand.center[1]),
+                    "point_source": "re_resolved_snapshot",
+                    "re_resolved": True,
+                    "re_resolve_reason": match_reason,
+                    "re_resolve_score": score,
+                    "stale_attempts": attempt,
+                    "fresh_snapshot": fresh,
+                }
+            last_reason = "stale_ref_detached_mid_action"
+        elif cand.center is not None:
+            return {
+                "ok": True,
+                "node": cand,
+                "x": float(cand.center[0]),
+                "y": float(cand.center[1]),
+                "point_source": "re_resolved_snapshot",
+                "re_resolved": True,
+                "re_resolve_reason": match_reason,
+                "re_resolve_score": score,
+                "stale_attempts": attempt,
+                "fresh_snapshot": fresh,
+            }
+
+    out: dict[str, Any] = {
+        "ok": False,
+        "ref": node.ref,
+        "reason": last_reason,
+        "role": last_disabled_node.role if last_disabled_node else node.role,
+        "name": _clean(last_disabled_node.name if last_disabled_node else node.name, 60),
+        "re_resolved": last_disabled_node is not None,
+        "stale_attempts": attempts,
+    }
+    if last_disabled_node is not None:
+        out["resolved_ref"] = last_disabled_node.ref
+    return out
+
+
+_ATTACH_CLICK_PROBE_FN = (
+    "function(){try{if(!this.isConnected)return false;"
+    "const st={down:false,up:false,clicked:false};"
+    "this.__omarchyClickProbe=st;"
+    "this.addEventListener('pointerdown',()=>{st.down=true;},{once:true,capture:true,passive:true});"
+    "this.addEventListener('mousedown',()=>{st.down=true;},{once:true,capture:true,passive:true});"
+    "this.addEventListener('mouseup',()=>{st.up=true;},{once:true,capture:true,passive:true});"
+    "this.addEventListener('click',()=>{st.clicked=true;},{once:true,capture:true,passive:true});"
+    "return true;}catch(e){return false;}}"
+)
+
+_READ_CLICK_PROBE_FN = (
+    "function(){try{const st=this.__omarchyClickProbe;"
+    "try{delete this.__omarchyClickProbe;}catch(e){}"
+    "if(!st)return null;"
+    "return {down:!!st.down,up:!!st.up,clicked:!!st.clicked,connected:!!this.isConnected};}"
+    "catch(e){return null;}}"
+)
 
 
 def click_ref(
@@ -1861,37 +2371,216 @@ def click_ref(
     button: str = "left",
     click_count: int = 1,
     scroll: bool = True,
+    re_resolve: bool = True,
+    stale_retries: int = 5,
+    retry_delay_s: float = 0.08,
+    extractor: CDPAXExtractor | None = None,
+    screen_fn: Callable[[Any, AXSnapshot], AXSnapshot] | None = None,
+    verify_hit: bool | None = None,
 ) -> dict[str, Any]:
-    """Trusted CDP mouse click at the live bbox center of ``ref`` (scrolling it into view first)."""
+    """Trusted CDP mouse click at the live bbox center of ``ref`` (scrolling it into view first).
+
+    Automatically detects detached/stale DOM nodes (e.g. during dynamic SPA remount storms) and
+    re-resolves ``ref`` onto its live counterpart without falling back to stale coordinates.
+    When stale recovery activates (or ``verify_hit=True``), attaches a one-shot passive delivery
+    probe so a remount occurring in the millisecond between box-model measurement and mouse
+    dispatch is detected and retried cleanly without ever double-clicking a delivered event.
+    """
     t0 = time.perf_counter()
     node = _lookup(snapshot, ref)
     if not node.enabled:
         return {"ok": False, "ref": node.ref, "reason": "disabled", "role": node.role, "name": _clean(node.name, 60)}
     with _session_scope(cdp) as sess:
-        x, y, src = _live_center(sess, node, scroll=scroll)
-        base = {"x": x, "y": y, "button": button, "modifiers": 0}
-        events = [
-            ("Input.dispatchMouseEvent", {**base, "type": "mouseMoved", "button": "none"}),
-            ("Input.dispatchMouseEvent", {**base, "type": "mousePressed", "clickCount": click_count, "buttons": 1}),
-            ("Input.dispatchMouseEvent", {**base, "type": "mouseReleased", "clickCount": click_count, "buttons": 0}),
-        ]
-        sess.call_many(events)
+        max_dispatch_attempts = max(1, int(stale_retries)) if re_resolve else 1
+        any_re_resolved = False
+        last_re_resolve_reason = ""
+        total_stale_attempts = 0
+        hit_verified: bool | None = None
+        active: AXNode = node
+        x, y, src = 0.0, 0.0, "snapshot"
+
+        for dispatch_attempt in range(max_dispatch_attempts):
+            acq = _acquire_live_target(
+                sess,
+                snapshot,
+                node,
+                scroll=scroll,
+                re_resolve=re_resolve,
+                stale_retries=stale_retries,
+                retry_delay_s=retry_delay_s,
+                extractor=extractor,
+                screen_fn=screen_fn,
+                force_re_resolve=(dispatch_attempt > 0),
+            )
+            if not acq.get("ok"):
+                return {**acq, "latency_ms": round((time.perf_counter() - t0) * 1000, 2)}
+
+            active = acq["node"]
+            x, y, src = float(acq["x"]), float(acq["y"]), str(acq["point_source"])
+            if acq.get("re_resolved"):
+                any_re_resolved = True
+                last_re_resolve_reason = str(acq.get("re_resolve_reason") or last_re_resolve_reason)
+            total_stale_attempts += int(acq.get("stale_attempts") or 0)
+
+            use_probe = (
+                bool(verify_hit)
+                if verify_hit is not None
+                else (any_re_resolved and bool(re_resolve))
+            )
+            probe_oid: str | None = None
+            if use_probe and active.backend_node_id:
+                r_res = sess.call_many(
+                    [("DOM.resolveNode", {"backendNodeId": active.backend_node_id})],
+                    raise_errors=False,
+                )[0]
+                oid = ((r_res.get("object") or {}).get("objectId")) if isinstance(r_res, dict) else None
+                if not oid:
+                    if dispatch_attempt + 1 < max_dispatch_attempts:
+                        any_re_resolved = True
+                        time.sleep(0.015)
+                        continue
+                else:
+                    setup_res = sess.call_many(
+                        [
+                            ("Runtime.callFunctionOn", {"objectId": oid, "functionDeclaration": _ATTACH_CLICK_PROBE_FN, "returnByValue": True}),
+                            ("DOM.getBoxModel", {"backendNodeId": active.backend_node_id}),
+                        ],
+                        raise_errors=False,
+                    )
+                    att, bm_fresh = setup_res[0], setup_res[1]
+                    att_val = ((att.get("result") or {}).get("value")) if isinstance(att, dict) else None
+                    bm_ok = False
+                    if isinstance(bm_fresh, dict) and bm_fresh.get("model"):
+                        quad = bm_fresh["model"].get("content") or bm_fresh["model"].get("border")
+                        if quad and len(quad) >= 8:
+                            xs, ys = quad[0::2], quad[1::2]
+                            if max(xs) - min(xs) > 0 and max(ys) - min(ys) > 0:
+                                x, y = sum(xs) / 4.0, sum(ys) / 4.0
+                                bm_ok = True
+                    if att_val is False or (isinstance(bm_fresh, Exception) and _is_stale_node_error(bm_fresh)):
+                        with contextlib.suppress(Exception):
+                            sess.call_many([("Runtime.releaseObject", {"objectId": oid})], raise_errors=False)
+                        if dispatch_attempt + 1 < max_dispatch_attempts:
+                            any_re_resolved = True
+                            time.sleep(0.015)
+                            continue
+                    elif att_val is True and bm_ok:
+                        probe_oid = oid
+                    else:
+                        with contextlib.suppress(Exception):
+                            sess.call_many([("Runtime.releaseObject", {"objectId": oid})], raise_errors=False)
+
+            base = {"x": x, "y": y, "button": button, "modifiers": 0}
+            events: list[tuple[str, dict[str, Any] | None]] = [
+                ("Input.dispatchMouseEvent", {**base, "type": "mouseMoved", "button": "none"}),
+                ("Input.dispatchMouseEvent", {**base, "type": "mousePressed", "clickCount": click_count, "buttons": 1}),
+                ("Input.dispatchMouseEvent", {**base, "type": "mouseReleased", "clickCount": click_count, "buttons": 0}),
+            ]
+            if probe_oid:
+                events.append(
+                    ("Runtime.callFunctionOn", {"objectId": probe_oid, "functionDeclaration": _READ_CLICK_PROBE_FN, "returnByValue": True})
+                )
+                events.append(("Runtime.releaseObject", {"objectId": probe_oid}))
+                ev_res = sess.call_many(events, raise_errors=False)
+                for item in ev_res[:3]:
+                    if isinstance(item, Exception):
+                        raise item
+                probe_raw = ev_res[3]
+                probe_val = ((probe_raw.get("result") or {}).get("value")) if isinstance(probe_raw, dict) else None
+                if isinstance(probe_val, dict) and "clicked" in probe_val:
+                    delivered = bool(probe_val.get("clicked") or probe_val.get("down") or probe_val.get("up"))
+                    hit_verified = delivered
+                    if not delivered:
+                        if dispatch_attempt + 1 < max_dispatch_attempts:
+                            any_re_resolved = True
+                            time.sleep(0.015)
+                            continue
+                        return {
+                            "ok": False,
+                            "ref": node.ref,
+                            "resolved_ref": active.ref,
+                            "reason": "click_not_delivered",
+                            "role": active.role,
+                            "name": _clean(active.name, 60),
+                            "x": round(x, 1),
+                            "y": round(y, 1),
+                            "point_source": src,
+                            "re_resolved": any_re_resolved,
+                            "re_resolve_reason": last_re_resolve_reason,
+                            "stale_attempts": total_stale_attempts,
+                            "hit_verified": False,
+                            "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
+                        }
+            else:
+                sess.call_many(events)
+            break
     return {
         "ok": True,
         "ref": node.ref,
-        "role": node.role,
-        "name": _clean(node.name, 60),
+        "resolved_ref": active.ref,
+        "role": active.role,
+        "name": _clean(active.name, 60),
         "x": round(x, 1),
         "y": round(y, 1),
         "point_source": src,
+        "re_resolved": any_re_resolved,
+        "re_resolve_reason": last_re_resolve_reason,
+        "stale_attempts": total_stale_attempts,
+        "hit_verified": hit_verified,
         "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
     }
 
 
 _SELECT_ALL_FN = (
-    "function(){try{this.focus();if(typeof this.select==='function'){this.select();return 'select';}"
-    "if(this.isContentEditable){const s=getSelection();s.selectAllChildren(this);return 'range';}}catch(e){}return 'none';}"
+    "function(){try{if(!this.isConnected)return 'detached';this.focus();"
+    "if(typeof this.select==='function'){this.select();return 'select';}"
+    "if(this.isContentEditable){const s=getSelection();s.selectAllChildren(this);return 'range';}}"
+    "catch(e){}return 'none';}"
 )
+
+_READBACK_INPUT_FN = (
+    "function(){try{if(!this.isConnected)return {connected:false};"
+    "const doc=this.ownerDocument||document;const rn=this.getRootNode?this.getRootNode():doc;"
+    "const val=(typeof this.value==='string')?this.value:(this.isContentEditable?(this.textContent||''):null);"
+    "const focused=(doc.activeElement===this)||!!(rn&&rn.activeElement===this);"
+    "return {connected:true,value:val,focused:focused,type:(this.type||'').toLowerCase()};}"
+    "catch(e){return {connected:false};}}"
+)
+
+_FOCUS_IF_CONNECTED_FN = (
+    "function(){try{if(!this.isConnected)return false;this.focus();return true;}catch(e){return false;}}"
+)
+
+
+def _text_landed(actual_val: str | None, expected_text: str, *, clear: bool) -> bool:
+    if actual_val is None:
+        return False
+    if expected_text == "":
+        return actual_val == ""
+    if clear:
+        return actual_val == expected_text or actual_val.strip().lower() == expected_text.strip().lower()
+    return actual_val.endswith(expected_text) or (expected_text in actual_val)
+
+
+def _call_on_backend_node(sess: Any, backend_node_id: int, fn_decl: str) -> tuple[bool, Any]:
+    """Resolve ``backend_node_id`` safely (never throws on stale node) and invoke ``fn_decl``."""
+    r = sess.call_many([("DOM.resolveNode", {"backendNodeId": backend_node_id})], raise_errors=False)[0]
+    if isinstance(r, Exception) or not isinstance(r, dict):
+        return False, r
+    oid = (r.get("object") or {}).get("objectId")
+    if not oid:
+        return False, None
+    res = sess.call_many(
+        [
+            ("Runtime.callFunctionOn", {"objectId": oid, "functionDeclaration": fn_decl, "returnByValue": True}),
+            ("Runtime.releaseObject", {"objectId": oid}),
+        ],
+        raise_errors=False,
+    )
+    fn_res = res[0]
+    if isinstance(fn_res, Exception) or not isinstance(fn_res, dict) or fn_res.get("exceptionDetails"):
+        return False, fn_res
+    return True, (fn_res.get("result") or {}).get("value")
 
 
 def type_ref(
@@ -1902,41 +2591,162 @@ def type_ref(
     submit: bool = False,
     *,
     clear: bool = True,
+    re_resolve: bool = True,
+    stale_retries: int = 5,
+    retry_delay_s: float = 0.08,
+    extractor: CDPAXExtractor | None = None,
+    screen_fn: Callable[[Any, AXSnapshot], AXSnapshot] | None = None,
 ) -> dict[str, Any]:
-    """Click ``ref`` to focus it, optionally select existing content, ``Input.insertText`` and Enter."""
+    """Click ``ref`` to focus it, optionally select existing content, ``Input.insertText`` and Enter.
+
+    Hardened against SPA mutation storms: automatically re-resolves stale inputs, catches mid-typing
+    detachment/focus loss via live value readback before submitting, and retries idempotently until
+    the expected text lands cleanly.
+    """
     t0 = time.perf_counter()
     node = _lookup(snapshot, ref)
-    click = click_ref(cdp, snapshot, ref)
-    if not click.get("ok"):
-        return {**click, "typed": False}
+    if not node.enabled:
+        return {"ok": False, "typed": False, "ref": node.ref, "reason": "disabled", "role": node.role, "name": _clean(node.name, 60)}
+
+    enter_key = {"key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13}
+    backspace_key = {"key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8, "nativeVirtualKeyCode": 8}
+
     with _session_scope(cdp) as sess:
-        if clear and node.backend_node_id:
-            r = sess.call("DOM.resolveNode", {"backendNodeId": node.backend_node_id})
-            oid = (r.get("object") or {}).get("objectId")
-            if oid:
+        max_type_attempts = max(1, int(stale_retries)) if re_resolve else 1
+        any_re_resolved = False
+        last_re_resolve_reason = ""
+        total_stale_attempts = 0
+        inserted_once = False
+        value_verified: bool | None = None
+        last_active: AXNode = node
+        last_x, last_y, last_src = 0.0, 0.0, "snapshot"
+
+        for type_attempt in range(max_type_attempts):
+            acq = _acquire_live_target(
+                sess,
+                snapshot,
+                node,
+                scroll=True,
+                re_resolve=re_resolve,
+                stale_retries=stale_retries,
+                retry_delay_s=retry_delay_s,
+                extractor=extractor,
+                screen_fn=screen_fn,
+                force_re_resolve=(type_attempt > 0),
+            )
+            if not acq.get("ok"):
+                return {**acq, "typed": False, "latency_ms": round((time.perf_counter() - t0) * 1000, 2)}
+
+            active: AXNode = acq["node"]
+            last_active = active
+            last_x, last_y, last_src = float(acq["x"]), float(acq["y"]), str(acq["point_source"])
+            if acq.get("re_resolved"):
+                any_re_resolved = True
+                last_re_resolve_reason = str(acq.get("re_resolve_reason") or last_re_resolve_reason)
+            total_stale_attempts += int(acq.get("stale_attempts") or 0)
+
+            # If a prior attempt already sent Input.insertText and the SPA copied the value into
+            # the newly remounted input before detaching the old one, do not double-type!
+            if (
+                type_attempt > 0
+                and inserted_once
+                and active.role in _TEXT_INPUT_ROLES
+                and _text_landed(active.value, text, clear=clear)
+            ):
+                value_verified = True
+                if submit:
+                    if active.backend_node_id:
+                        ok_f, focused = _call_on_backend_node(sess, active.backend_node_id, _FOCUS_IF_CONNECTED_FN)
+                        if not ok_f or focused is False:
+                            if type_attempt + 1 < max_type_attempts:
+                                continue
+                    sess.call_many(
+                        [
+                            ("Input.dispatchKeyEvent", {"type": "keyDown", "text": "\r", "unmodifiedText": "\r", **enter_key}),
+                            ("Input.dispatchKeyEvent", {"type": "keyUp", **enter_key}),
+                        ]
+                    )
+                break
+
+            base = {"x": last_x, "y": last_y, "button": "left", "modifiers": 0}
+            sess.call_many(
+                [
+                    ("Input.dispatchMouseEvent", {**base, "type": "mouseMoved", "button": "none"}),
+                    ("Input.dispatchMouseEvent", {**base, "type": "mousePressed", "clickCount": 1, "buttons": 1}),
+                    ("Input.dispatchMouseEvent", {**base, "type": "mouseReleased", "clickCount": 1, "buttons": 0}),
+                ]
+            )
+
+            if clear and active.backend_node_id:
+                ok_sel, sel_status = _call_on_backend_node(sess, active.backend_node_id, _SELECT_ALL_FN)
+                if (not ok_sel or sel_status == "detached") and re_resolve and type_attempt + 1 < max_type_attempts:
+                    any_re_resolved = True
+                    continue
+
+            if text == "" and clear:
                 sess.call_many(
                     [
-                        ("Runtime.callFunctionOn", {"objectId": oid, "functionDeclaration": _SELECT_ALL_FN, "returnByValue": True}),
-                        ("Runtime.releaseObject", {"objectId": oid}),
-                    ],
-                    raise_errors=False,
+                        ("Input.dispatchKeyEvent", {"type": "keyDown", **backspace_key}),
+                        ("Input.dispatchKeyEvent", {"type": "keyUp", **backspace_key}),
+                    ]
                 )
-        calls: list[tuple[str, dict[str, Any] | None]] = [("Input.insertText", {"text": text})]
-        if submit:
-            key = {"key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13}
-            calls += [
-                ("Input.dispatchKeyEvent", {"type": "keyDown", "text": "\r", "unmodifiedText": "\r", **key}),
-                ("Input.dispatchKeyEvent", {"type": "keyUp", **key}),
-            ]
-        sess.call_many(calls)
+            else:
+                sess.call_many([("Input.insertText", {"text": text})])
+            inserted_once = True
+
+            # Verify live value landed before pressing Enter (catches mid-typing remounts/focus drops).
+            need_retry = False
+            needs_refocus = False
+            if re_resolve and active.backend_node_id and active.role in _TEXT_INPUT_ROLES:
+                ok_rb, rb = _call_on_backend_node(sess, active.backend_node_id, _READBACK_INPUT_FN)
+                if not ok_rb:
+                    need_retry = True
+                elif isinstance(rb, dict) and "connected" in rb:
+                    if not rb.get("connected"):
+                        need_retry = True
+                    else:
+                        actual_val = rb.get("value")
+                        if actual_val is not None:
+                            if _text_landed(str(actual_val), text, clear=clear):
+                                value_verified = True
+                                needs_refocus = not bool(rb.get("focused"))
+                            else:
+                                value_verified = False
+                                need_retry = True
+
+            if need_retry and type_attempt + 1 < max_type_attempts:
+                any_re_resolved = True
+                time.sleep(0.025)
+                continue
+
+            if submit:
+                if needs_refocus and active.backend_node_id:
+                    ok_f, focused = _call_on_backend_node(sess, active.backend_node_id, _FOCUS_IF_CONNECTED_FN)
+                    if (not ok_f or focused is False) and re_resolve and type_attempt + 1 < max_type_attempts:
+                        any_re_resolved = True
+                        continue
+                sess.call_many(
+                    [
+                        ("Input.dispatchKeyEvent", {"type": "keyDown", "text": "\r", "unmodifiedText": "\r", **enter_key}),
+                        ("Input.dispatchKeyEvent", {"type": "keyUp", **enter_key}),
+                    ]
+                )
+            break
+
     return {
         "ok": True,
         "typed": True,
         "ref": node.ref,
+        "resolved_ref": last_active.ref,
         "chars": len(text),
         "submitted": submit,
-        "x": click["x"],
-        "y": click["y"],
+        "x": round(last_x, 1),
+        "y": round(last_y, 1),
+        "point_source": last_src,
+        "re_resolved": any_re_resolved,
+        "re_resolve_reason": last_re_resolve_reason,
+        "stale_attempts": total_stale_attempts,
+        "value_verified": value_verified,
         "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
     }
 
@@ -2581,6 +3391,8 @@ class CDPTabManager:
         before_ids = {t.target_id for t in self.list_tabs()}
 
         tab_closed_during_click = False
+        if "extractor" not in click_kwargs:
+            click_kwargs = {**click_kwargs, "extractor": self.extractor}
         try:
             click_out = click_ref(sess, snapshot, ref, **click_kwargs)
         except Exception as exc:  # noqa: BLE001
@@ -3505,16 +4317,19 @@ class AXToolHandler:
                 before_tab_ids = {t.target_id for t in list_cdp_tabs(int(cdp_port), self.cdp_host)}
         sess = self._open_cdp(int(cdp_port), url_substring, target_id)
         try:
+            def _screen_cb(cur_sess: Any, cur_snap: AXSnapshot) -> AXSnapshot:
+                g_inst = self.guard
+                if g_inst is None:
+                    from .action_guard import ActionGuard
+
+                    g_inst = ActionGuard()
+                return screen_cdp_page(cur_sess, g_inst, snapshot=cur_snap, extractor=self.cdp)["snapshot"]
+
             snap = self._last.get(key)
             if snap is None or (ref and resolve_ref(snap, ref) is None) or target:
                 snap = self.cdp.extract(sess)
                 if should_screen:
-                    g_inst = self.guard
-                    if g_inst is None:
-                        from .action_guard import ActionGuard
-
-                        g_inst = ActionGuard()
-                    snap = screen_cdp_page(sess, g_inst, snapshot=snap, extractor=self.cdp)["snapshot"]
+                    snap = _screen_cb(sess, snap)
                     self._last[key] = snap
             g = self.grounder.ground(ref or target or "", snap)
             if not g.found:
@@ -3524,9 +4339,23 @@ class AXToolHandler:
             tab_closed = False
             try:
                 if text is not None:
-                    out = type_ref(sess, snap, g.ref or "", text, submit=submit)
+                    out = type_ref(
+                        sess,
+                        snap,
+                        g.ref or "",
+                        text,
+                        submit=submit,
+                        extractor=self.cdp,
+                        screen_fn=_screen_cb if should_screen else None,
+                    )
                 else:
-                    out = click_ref(sess, snap, g.ref or "")
+                    out = click_ref(
+                        sess,
+                        snap,
+                        g.ref or "",
+                        extractor=self.cdp,
+                        screen_fn=_screen_cb if should_screen else None,
+                    )
             except Exception as exc:  # noqa: BLE001
                 if not _is_ws_closed_error(exc) or self._custom_factory:
                     raise

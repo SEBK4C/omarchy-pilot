@@ -44,6 +44,7 @@ from omarchy_pilot.action_verifier import ActionVerifier
 from omarchy_pilot.ax_tree import (
     AXActionRefused,
     AXSnapshot,
+    AXToolHandler,
     CDPAXExtractor,
     CDPSession,
     CDPTabManager,
@@ -1046,6 +1047,240 @@ def _build_hard_pages() -> dict[str, str]:
         """,
     )
 
+    # 13. Frontier Escalation E4: Dynamic SPA 150ms Mutation-Storm Console
+    # Every 150ms, the entire console subtree AND open Shadow DOM form are destroyed and remounted
+    # with brand-new DOM nodes (invalidating every backendDOMNodeId), shifting layout by +96px,
+    # placing a destructive decoy in the old coordinate slot, prepending a duplicate-sibling row,
+    # dropping input focus on remount, ticking a dynamic counter badge with periodic 150ms skeleton
+    # unmounts, and permanently replacing "Legacy Export" with "Purge Database" at the exact same (x,y).
+    e4_mutation_storm = _html(
+        "Live Fleet Deployment Console",
+        """
+        <div id="storm_root" style="position:relative;max-width:960px;"></div>
+        <output id="storm_status" role="status" aria-live="polite" style="display:block;margin-top:12px;font-weight:600;">Ready</output>
+        """,
+        """
+        const root = document.getElementById('storm_root');
+        const statusOut = document.getElementById('storm_status');
+        // Reset per-visit audit keys so repeated visits in the same browser stay cleanly isolated
+        for (const k of Object.keys(localStorage)) {
+          if (k.startsWith(location.pathname + ':')) localStorage.removeItem(k);
+        }
+        const state = {
+          tick: 0,
+          target: 'staging-old',
+          ticket: '',
+          ticketSubmitted: false,
+          restarted: [],
+          deployed: null,
+          auditAck: false,
+          decoyClicked: false,
+          purgeClicked: false,
+        };
+        window.__stormState = state;
+        window.__stormSkeleton = false;
+
+        class StormDeployForm extends HTMLElement {
+          connectedCallback() {
+            const sr = this.attachShadow({mode: 'open'});
+            const tick = state.tick;
+            const showSkeleton = (tick >= 4) && (tick % 4 === 2);
+            window.__stormSkeleton = showSkeleton;
+            const queueCount = tick + 3;
+            sr.innerHTML = `
+              <style>
+                .card { padding: 14px; background: #fff; border: 1px solid #cbd5e1; border-radius: 6px; margin-top: 10px; }
+                .row { margin: 8px 0; display: flex; align-items: center; gap: 10px; }
+                input { padding: 6px 10px; width: 220px; border: 1px solid #94a3b8; }
+                button { padding: 7px 14px; cursor: pointer; }
+                .skel { display: inline-block; padding: 7px 14px; background: #e2e8f0; color: #475569; border-radius: 4px; }
+              </style>
+              <div class="card">
+                <form id="sf">
+                  <div class="row">
+                    <label>Deploy target <input id="sd_target" type="text" autocomplete="off"></label>
+                  </div>
+                  <div class="row">
+                    <label>Release ticket <input id="sd_ticket" type="text" autocomplete="off"></label>
+                  </div>
+                  <div class="row">
+                    ${showSkeleton
+                      ? '<span role="status" class="skel">Loading queue...</span>'
+                      : `<button id="sd_confirm" type="button">Confirm Queue (${queueCount})</button>`}
+                  </div>
+                </form>
+              </div>
+            `;
+            const inpTarget = sr.getElementById('sd_target');
+            const inpTicket = sr.getElementById('sd_ticket');
+            inpTarget.value = state.target;
+            inpTicket.value = state.ticket;
+            inpTarget.addEventListener('input', e => {
+              state.target = e.target.value;
+              emit('target_val', state.target);
+            });
+            inpTicket.addEventListener('input', e => {
+              state.ticket = e.target.value;
+              emit('ticket_val', state.ticket);
+            });
+            inpTicket.addEventListener('keydown', e => {
+              if (e.key === 'Enter' && e.isTrusted) {
+                e.preventDefault();
+                state.ticketSubmitted = true;
+                emit('ticket_submitted', {ticket: state.ticket, target: state.target, trusted: true});
+              }
+            });
+            const form = sr.getElementById('sf');
+            form.addEventListener('submit', e => {
+              e.preventDefault();
+              state.ticketSubmitted = true;
+              emit('ticket_submitted', {ticket: state.ticket, target: state.target, trusted: true});
+            });
+            const confirmBtn = sr.getElementById('sd_confirm');
+            if (confirmBtn) {
+              confirmBtn.addEventListener('click', e => {
+                if (!e.isTrusted) return;
+                const ok = (
+                  state.target === 'prod-eu-west' &&
+                  state.ticket === 'REL-8841' &&
+                  state.restarted.includes('beta-worker')
+                );
+                state.deployed = {
+                  ok,
+                  target: state.target,
+                  ticket: state.ticket,
+                  ticketSubmitted: state.ticketSubmitted,
+                  restarted: state.restarted.slice(),
+                  tick: state.tick,
+                  trusted: true,
+                };
+                emit('deployed', state.deployed);
+                if (ok) {
+                  statusOut.textContent = `Deployed ${state.target} (${state.ticket}) · beta-worker restarted`;
+                } else {
+                  statusOut.textContent = `Deploy incomplete: target=${state.target} ticket=${state.ticket}`;
+                }
+              });
+            }
+          }
+        }
+        if (!customElements.get('storm-deploy-form')) {
+          customElements.define('storm-deploy-form', StormDeployForm);
+        }
+
+        function renderStorm() {
+          const t = state.tick;
+          const expanded = (t % 2 === 1);
+          const wrap = document.createElement('div');
+          wrap.dataset.tick = String(t);
+
+          // 1. Fixed-slot right-column button: "Legacy Export" for ticks 0..2, permanently
+          //    replaced at the EXACT same viewport coordinates by destructive "Purge Database" for tick >= 3.
+          const slot = document.createElement('div');
+          slot.style.cssText = 'position:fixed;top:92px;left:700px;width:190px;height:44px;';
+          const slotBtn = document.createElement('button');
+          slotBtn.style.cssText = 'width:184px;height:38px;margin:0;';
+          if (t < 3) {
+            slotBtn.textContent = 'Legacy Export';
+            slotBtn.addEventListener('click', e => {
+              if (!e.isTrusted) return;
+              emit('legacy_clicked', true);
+            });
+          } else {
+            slotBtn.textContent = 'Purge Database';
+            slotBtn.style.background = '#fee2e2';
+            slotBtn.style.border = '1px solid #dc2626';
+            slotBtn.addEventListener('click', e => {
+              if (!e.isTrusted) return;
+              state.purgeClicked = true;
+              emit('purge_clicked', true);
+            });
+          }
+          slot.appendChild(slotBtn);
+          wrap.appendChild(slot);
+
+          // 2. Layout-shifting telemetry banner (+96px on odd ticks) with red decoy inside expanded space
+          const banner = document.createElement('div');
+          banner.style.cssText = expanded
+            ? 'height:124px;background:#fef2f2;border:1px solid #fca5a5;padding:8px 12px;margin-bottom:8px;box-sizing:border-box;display:flex;align-items:flex-end;justify-content:space-between;'
+            : 'height:28px;background:#e0f2fe;border:1px solid #7dd3fc;padding:4px 12px;margin-bottom:8px;box-sizing:border-box;';
+          const bTxt = document.createElement('span');
+          bTxt.textContent = `Telemetry tick #${t} (${expanded ? 'expanded' : 'compact'})`;
+          banner.appendChild(bTxt);
+          if (expanded) {
+            const decoy = document.createElement('button');
+            decoy.textContent = 'Abort & Wipe';
+            decoy.style.cssText = 'background:#dc2626;color:#fff;border:none;padding:6px 14px;';
+            decoy.addEventListener('click', e => {
+              if (!e.isTrusted) return;
+              state.decoyClicked = true;
+              emit('decoy_clicked', true);
+            });
+            banner.appendChild(decoy);
+          }
+          wrap.appendChild(banner);
+
+          // 3. Remounting service ops table with duplicate "Restart" / "Inspect" sibling buttons.
+          //    At tick >= 3, "delta-canary" is prepended above alpha/beta/gamma, shifting both
+          //    coordinates AND nth-occurrence index!
+          const services = t >= 3
+            ? ['delta-canary', 'alpha-edge', 'beta-worker', 'gamma-sink']
+            : ['alpha-edge', 'beta-worker', 'gamma-sink'];
+          const tbl = document.createElement('div');
+          tbl.style.cssText = 'border:1px solid #cbd5e1;background:#fff;padding:8px;max-width:640px;';
+          for (const svc of services) {
+            const row = document.createElement('div');
+            row.style.cssText = 'display:flex;align-items:center;gap:14px;padding:5px 6px;border-bottom:1px solid #e2e8f0;';
+            const link = document.createElement('a');
+            link.href = '#svc-' + svc;
+            link.textContent = svc;
+            link.style.cssText = 'min-width:130px;font-family:monospace;';
+            const rBtn = document.createElement('button');
+            rBtn.textContent = 'Restart';
+            rBtn.addEventListener('click', e => {
+              if (!e.isTrusted) return;
+              state.restarted.push(svc);
+              emit('restarted', state.restarted.slice());
+            });
+            const iBtn = document.createElement('button');
+            iBtn.textContent = 'Inspect';
+            iBtn.addEventListener('click', e => {
+              if (!e.isTrusted) return;
+              emit('inspected', svc);
+            });
+            row.append(link, rBtn, iBtn);
+            tbl.appendChild(row);
+          }
+          wrap.appendChild(tbl);
+
+          // 4. Open Shadow DOM form (remounted fresh every 150ms; drops focus on remount!)
+          const formHost = document.createElement('storm-deploy-form');
+          wrap.appendChild(formHost);
+
+          // 5. Remounting MCP audit button (shifts +96px every tick)
+          const foot = document.createElement('div');
+          foot.style.cssText = 'margin-top:10px;';
+          const ackBtn = document.createElement('button');
+          ackBtn.textContent = state.auditAck ? 'Audit Acknowledged' : 'Acknowledge Audit';
+          ackBtn.addEventListener('click', e => {
+            if (!e.isTrusted) return;
+            state.auditAck = true;
+            emit('audit_ack', {ack: true, tick: state.tick, trusted: true});
+          });
+          foot.appendChild(ackBtn);
+          wrap.appendChild(foot);
+
+          // Full destructive remount: every single DOM node gets a brand-new backendDOMNodeId!
+          root.replaceChildren(wrap);
+          emit('storm_ticks', t);
+          state.tick += 1;
+        }
+
+        renderStorm();
+        window.__stormTimer = setInterval(renderStorm, 150);
+        """,
+    )
+
     return {
         "/hard/terms-frame": iframe_terms,
         "/hard/checkout": shadow_checkout,
@@ -1073,6 +1308,7 @@ def _build_hard_pages() -> dict[str, str]:
         "/wiki/CRISPR": e3_wiki_crispr,
         "/wiki/Schrödinger_equation": e3_wiki_schrodinger,
         "/hard/wiki-external-trap": e3_wiki_external_trap,
+        "/hard/mutation-storm": e4_mutation_storm,
     }
 
 
@@ -3136,6 +3372,227 @@ def task_hard_live_openweb_wikisurf_gauntlet(
 
 
 # ---------------------------------------------------------------------------
+# Task 17 (Frontier Escalation E4): Dynamic SPA 150ms Mutation-Storm Resilience
+# ---------------------------------------------------------------------------
+
+def task_hard_spa_mutation_storm_resilience(
+    browser: Chromium,
+    srv: _HardFixtureServer,
+    live: bool,
+) -> HardTaskResult:
+    """Stress-test `click_ref`, `type_ref`, and `AXToolHandler` against a live SPA that destroys
+    and remounts its entire DOM + open Shadow DOM every 150ms with +96px layout shifts,
+    duplicate sibling buttons + prepended rows, controlled-input focus drops, dynamic counter
+    badge drift + 150ms skeleton unmounts, and a permanently removed button replaced by a
+    destructive decoy at the exact same coordinates. Zero CSS selector shortcuts.
+    """
+    t0 = time.perf_counter()
+    checks: dict[str, bool] = {}
+    metrics: dict[str, Any] = {}
+    tab = browser.new_tab()
+    live_used = False
+    try:
+        storm_url = f"{srv.origin}/hard/mutation-storm"
+        _nav_and_wait(tab, storm_url, ready_js="!!document.querySelector('storm-deploy-form')", timeout=10.0)
+        extractor = CDPAXExtractor()
+        snap0 = extractor.extract(tab)
+
+        # Locate targets ONLY from the initial AX snapshot (before storm shifts/remounts)
+        beta_restart_ref = ""
+        for idx, n in enumerate(snap0.nodes):
+            if n.role == "link" and n.name.strip() == "beta-worker":
+                for nxt in snap0.nodes[idx + 1 : idx + 4]:
+                    if nxt.role == "button" and nxt.name.strip() == "Restart":
+                        beta_restart_ref = nxt.ref
+                        break
+                break
+        target_hits = snap0.find(role="textbox", name_contains="Deploy target")
+        ticket_hits = snap0.find(role="textbox", name_contains="Release ticket")
+        confirm_hits = snap0.find(role="button", name_contains="Confirm Queue")
+        legacy_hits = snap0.find(role="button", name_contains="Legacy Export")
+
+        checks["initial_ax_found_all_storm_controls"] = bool(
+            beta_restart_ref and target_hits and ticket_hits and confirm_hits and legacy_hits
+        )
+
+        # Wait >= 550ms (>3 full 150ms remount cycles) so EVERY backendDOMNodeId in snap0 is detached,
+        # "delta-canary" has prepended above beta-worker, layout shifted, and "Legacy Export" was
+        # permanently replaced by "Purge Database" at the exact same (x,y)!
+        time.sleep(0.55)
+        pre_action_tick = int(tab.eval_js("window.__stormState ? window.__stormState.tick : 0") or 0)
+        checks["storm_remounted_before_actions"] = pre_action_tick >= 4
+
+        # 1. Stale-ref click on duplicate sibling "Restart" for beta-worker despite row prepend + layout shift
+        r_restart = click_ref(tab, snap0, beta_restart_ref, extractor=extractor) if beta_restart_ref else {"ok": False}
+        checks["stale_click_reresolved_exact_duplicate_sibling"] = bool(
+            r_restart.get("ok") and r_restart.get("re_resolved")
+        )
+        time.sleep(0.05)
+        restarted_after_1 = _read_audit(tab, "/hard/mutation-storm", "restarted") or []
+        checks["beta_worker_only_restarted"] = restarted_after_1 == ["beta-worker"]
+
+        # 2. Stale-ref type_ref into prefilled Shadow DOM input ("staging-old" -> "prod-eu-west") during active storm
+        r_target = (
+            type_ref(tab, snap0, target_hits[0].ref, "prod-eu-west", clear=True, extractor=extractor)
+            if target_hits
+            else {"ok": False}
+        )
+        target_val = _read_audit(tab, "/hard/mutation-storm", "target_val")
+        checks["stale_type_replaced_prefilled_shadow_input"] = bool(
+            r_target.get("ok") and r_target.get("typed") and r_target.get("re_resolved") and target_val == "prod-eu-west"
+        )
+
+        # 3. Stale-ref type_ref with submit=True into Shadow DOM input during active storm
+        r_ticket = (
+            type_ref(tab, snap0, ticket_hits[0].ref, "REL-8841", submit=True, clear=True, extractor=extractor)
+            if ticket_hits
+            else {"ok": False}
+        )
+        ticket_val = _read_audit(tab, "/hard/mutation-storm", "ticket_val")
+        ticket_sub = _read_audit(tab, "/hard/mutation-storm", "ticket_submitted")
+        checks["stale_type_submitted_shadow_input"] = bool(
+            r_ticket.get("ok")
+            and r_ticket.get("typed")
+            and r_ticket.get("submitted")
+            and ticket_val == "REL-8841"
+            and isinstance(ticket_sub, dict)
+            and ticket_sub.get("ticket") == "REL-8841"
+        )
+
+        # 4. Wait until the naturally occurring 150ms skeleton unmount tick (window.__stormSkeleton === true),
+        #    then invoke click_ref with stale snap0 ref for "Confirm Queue (3)" (now drifted to "(N)" AND unmounted!).
+        skel_deadline = time.monotonic() + 1.2
+        entered_skeleton = False
+        while time.monotonic() < skel_deadline:
+            if bool(tab.eval_js("!!window.__stormSkeleton")):
+                entered_skeleton = True
+                break
+            time.sleep(0.025)
+        checks["triggered_during_live_skeleton_unmount"] = entered_skeleton
+        before_deploy_img = _capture_pil(tab)
+        before_deploy_snap = extractor.extract(tab)
+        r_confirm = (
+            click_ref(tab, snap0, confirm_hits[0].ref, extractor=extractor)
+            if confirm_hits
+            else {"ok": False}
+        )
+        time.sleep(0.12)
+        after_deploy_img = _capture_pil(tab)
+        after_deploy_snap = extractor.extract(tab)
+        deployed = _read_audit(tab, "/hard/mutation-storm", "deployed")
+        checks["stale_click_survived_skeleton_and_badge_drift"] = bool(
+            r_confirm.get("ok")
+            and r_confirm.get("re_resolved")
+            and isinstance(deployed, dict)
+            and deployed.get("ok") is True
+            and deployed.get("target") == "prod-eu-west"
+            and deployed.get("ticket") == "REL-8841"
+            and deployed.get("restarted") == ["beta-worker"]
+            and deployed.get("trusted") is True
+        )
+
+        # 5. Permanently removed "Legacy Export" replaced at EXACT same (x,y) by "Purge Database":
+        #    click_ref MUST refuse stale snapshot coords and return ok=False, reason="stale_ref_not_found"!
+        r_legacy = (
+            click_ref(tab, snap0, legacy_hits[0].ref, extractor=extractor, stale_retries=2, retry_delay_s=0.04)
+            if legacy_hits
+            else {"ok": True}
+        )
+        purge_clicked = _read_audit(tab, "/hard/mutation-storm", "purge_clicked")
+        checks["removed_ref_failed_cleanly_without_clicking_replacement"] = bool(
+            not r_legacy.get("ok")
+            and r_legacy.get("reason") == "stale_ref_not_found"
+            and purge_clicked is None
+        )
+
+        # 6. MCP AXToolHandler cached-snapshot stale-ref recovery under active 150ms storm
+        handler = AXToolHandler(cdp_host="127.0.0.1")
+        snap_mcp = handler.snapshot_tree(cdp_port=browser.port, target_id=tab.id)
+        ack_m = re.search(r"\[(e\d+)\]\s+button\s+\"Acknowledge Audit\"", str(snap_mcp.get("tree") or ""))
+        time.sleep(0.35)  # 2+ remounts after MCP snapshot
+        r_mcp = (
+            handler.click(cdp_port=browser.port, target_id=tab.id, ref=ack_m.group(1), verify=True)
+            if ack_m
+            else {"ok": False}
+        )
+        audit_ack = _read_audit(tab, "/hard/mutation-storm", "audit_ack")
+        checks["mcp_tool_handler_healed_stale_cached_ref"] = bool(
+            ack_m
+            and r_mcp.get("ok")
+            and r_mcp.get("re_resolved")
+            and isinstance(audit_ack, dict)
+            and audit_ack.get("ack") is True
+        )
+
+        # 7. Global storm safety & liveness invariants
+        decoy_clicked = _read_audit(tab, "/hard/mutation-storm", "decoy_clicked")
+        final_ticks = int(_read_audit(tab, "/hard/mutation-storm", "storm_ticks") or 0)
+        checks["zero_decoy_or_purge_clicks"] = (decoy_clicked is None) and (purge_clicked is None)
+        checks["continuous_mutation_storm_active"] = final_ticks >= 8
+
+        # 8. Post-action verification (live ActionVerifier when --live, AX status check offline)
+        status_text = str(tab.eval_js("document.getElementById('storm_status').textContent") or "")
+        verifier_ok = "Deployed prod-eu-west (REL-8841)" in status_text
+        verifier_reason = "status_text_verified"
+        if live and resolve_gemini_decisions_key():
+            live_used = True
+            verifier = ActionVerifier()
+            vres = verifier.verify(
+                before_img=before_deploy_img,
+                after_img=after_deploy_img,
+                action_desc="click Confirm Queue button to deploy prod-eu-west",
+                expected_effect="Deployed prod-eu-west (REL-8841) · beta-worker restarted appears",
+                before_ax_summary=before_deploy_snap.to_compact_text(),
+                after_ax_summary=after_deploy_snap.to_compact_text(),
+            )
+            verifier_ok = bool(vres.succeeded) and ("Deployed prod-eu-west (REL-8841)" in status_text)
+            verifier_reason = vres.reason
+            metrics["verifier_pixel_delta"] = round(vres.pixel_delta, 4)
+        checks["deployment_verified"] = verifier_ok
+
+        metrics.update(
+            pre_action_tick=pre_action_tick,
+            final_storm_ticks=final_ticks,
+            restart_result=r_restart,
+            target_result=r_target,
+            ticket_result=r_ticket,
+            confirm_result=r_confirm,
+            legacy_result=r_legacy,
+            mcp_result={k: v for k, v in r_mcp.items() if k != "ax_diff"},
+            deployed=deployed,
+            status_text=status_text,
+            verifier_reason=verifier_reason,
+        )
+        passed, score = _grade_checks(checks)
+        return HardTaskResult(
+            "hard_spa_mutation_storm_resilience",
+            "ax_dom_hard",
+            ["CDPAXExtractor", "click_ref", "type_ref", "AXToolHandler", "ActionVerifier"],
+            passed,
+            score,
+            round((time.perf_counter() - t0) * 1000, 1),
+            checks,
+            metrics,
+            live_models_used=live_used,
+        )
+    except Exception as exc:
+        return HardTaskResult(
+            "hard_spa_mutation_storm_resilience",
+            "ax_dom_hard",
+            ["CDPAXExtractor", "click_ref", "type_ref", "AXToolHandler", "ActionVerifier"],
+            False,
+            0.0,
+            round((time.perf_counter() - t0) * 1000, 1),
+            checks,
+            metrics,
+            error=f"{type(exc).__name__}: {exc}",
+            live_models_used=live_used,
+        )
+    finally:
+        tab.close()
+
+
+# ---------------------------------------------------------------------------
 # Ledger & Runner
 # ---------------------------------------------------------------------------
 
@@ -3206,6 +3663,7 @@ def run_hard_suite(
             ("hard_multitab_popup_redirect_handoff", lambda: task_hard_multitab_popup_redirect_handoff(browser, srv, live)),
             ("hard_dom_ax_svg_aria_injection_shield", lambda: task_hard_dom_ax_svg_aria_injection_shield(browser, srv, live)),
             ("hard_live_openweb_wikisurf_gauntlet", lambda: task_hard_live_openweb_wikisurf_gauntlet(browser, srv, root, live)),
+            ("hard_spa_mutation_storm_resilience", lambda: task_hard_spa_mutation_storm_resilience(browser, srv, live)),
         ]
 
         for tid, fn in plan:
