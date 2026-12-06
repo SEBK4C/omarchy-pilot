@@ -172,7 +172,7 @@ class ZoneWikiHTMLParser(HTMLParser):
         "printfooter", "authority-control", "shortdescription", "thumbcaption",
         "mw-jump-link", "vector-header-container", "vector-page-toolbar",
         "vector-column-start", "vector-column-end", "mw-footer-container",
-        "sidebar", "side-box",
+        "sidebar", "side-box", "mw-collapsed",
     })
 
     def __init__(self) -> None:
@@ -245,6 +245,8 @@ class ZoneWikiHTMLParser(HTMLParser):
             self._h2_count += 1
 
         if tag == "a":
+            if "new" in cls:
+                return
             href = amap.get("href") or ""
             slug: str | None = None
             if href.startswith("/wiki/"):

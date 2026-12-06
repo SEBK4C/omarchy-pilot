@@ -19,10 +19,12 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
 import time
+import unicodedata
 from typing import Any
 
 GEMINI_DECISIONS_HOST = "generativelanguage.googleapis.com"
@@ -201,8 +203,344 @@ def call_gemini_decisions(
     raise last_err
 
 
+_ZONE_RANK: dict[str, int] = {
+    "lead_visible": 0,
+    "lead_body": 0,
+    "lead_below": 1,
+    "infobox_top": 2,
+    "body_upper": 3,
+    "infobox": 4,
+    "body_lower": 5,
+}
+
+_TOPIC_STOPWORDS = frozenset({
+    "a", "an", "and", "as", "at", "by", "de", "for", "from", "in", "into",
+    "is", "la", "le", "of", "on", "or", "the", "to", "with",
+})
+
+_GENERIC_TOPIC_WORDS = frozenset({
+    "american", "art", "british", "century", "city", "country", "early",
+    "english", "european", "first", "french", "general", "german", "great",
+    "group", "history", "human", "international", "italian", "japanese",
+    "large", "late", "law", "life", "list", "major", "modern", "music",
+    "national", "natural", "new", "north", "old", "order", "part", "people",
+    "period", "place", "public", "science", "second", "small", "social",
+    "south", "special", "state", "states", "study", "style", "system",
+    "theory", "time", "type", "united", "war", "west", "western", "work", "world",
+})
+
+_DASH_TRANSLATE = str.maketrans({
+    "\u2010": "-",
+    "\u2011": "-",
+    "\u2012": "-",
+    "\u2013": "-",
+    "\u2014": "-",
+    "\u2212": "-",
+    "\u2018": "'",
+    "\u2019": "'",
+    "\u201c": '"',
+    "\u201d": '"',
+    "\u00a0": " ",
+})
+
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def normalize_topic(s: str) -> str:
+    """Canonical Unicode/punctuation/whitespace fold for Wikipedia titles and anchors."""
+    folded = unicodedata.normalize("NFKD", str(s or "")).translate(_DASH_TRANSLATE)
+    folded = "".join(ch for ch in folded if not unicodedata.combining(ch))
+    return " ".join(folded.replace("_", " ").strip().casefold().split())
+
+
 def _normalize_topic(s: str) -> str:
-    return " ".join(s.replace("_", " ").strip().lower().split())
+    return normalize_topic(s)
+
+
+def _topic_tokens(s: str) -> list[str]:
+    norm = normalize_topic(s)
+    return [tok for tok in _TOKEN_RE.findall(norm) if len(tok) >= 2 and tok not in _TOPIC_STOPWORDS]
+
+
+def lexical_target_affinity(cand: dict[str, Any], target_topic: str) -> float:
+    """
+    Lightweight lexical affinity between a candidate link and `target_topic`.
+    Used strictly to hoist deep-body candidate links into Batch 0 so `gemini-decision-1`
+    evaluates them instead of truncating them behind infobox noise — never overrides the
+    decision model except on exact canonical match (score >= 10.0).
+    """
+    norm_t = normalize_topic(target_topic)
+    if not norm_t:
+        return 0.0
+    norm_c_target = normalize_topic(str(cand.get("target") or ""))
+    norm_c_anchor = normalize_topic(str(cand.get("anchor") or ""))
+    if norm_c_target == norm_t or norm_c_anchor == norm_t:
+        return 10.0
+
+    best = 0.0
+    # Phrase containment (e.g. "crispr" inside "crispr-cas" / "crispr gene editing")
+    if len(norm_t) >= 3:
+        phrase_re = re.compile(rf"(?<![a-z0-9]){re.escape(norm_t)}(?![a-z0-9])")
+        if phrase_re.search(norm_c_target) or phrase_re.search(norm_c_anchor):
+            prefix_bonus = 0.8 if (norm_c_target.startswith(norm_t) or norm_c_anchor.startswith(norm_t)) else 0.0
+            best = max(best, 4.2 + prefix_bonus)
+
+    t_tokens = _topic_tokens(target_topic)
+    if not t_tokens:
+        return best
+    c_tokens = set(_topic_tokens(norm_c_target)) | set(_topic_tokens(norm_c_anchor))
+    if not c_tokens:
+        return best
+
+    overlap = 0.0
+    for tok in t_tokens:
+        if tok in c_tokens:
+            if tok.isdigit() or len(tok) <= 3 or tok in _GENERIC_TOPIC_WORDS:
+                overlap += 0.45
+            else:
+                overlap += 1.2 + 0.08 * min(len(tok), 10)
+    return max(best, round(overlap, 3))
+
+
+def _stratified_sample(items: list[dict[str, Any]], count: int) -> list[dict[str, Any]]:
+    if count <= 0 or not items:
+        return []
+    if len(items) <= count:
+        return list(items)
+    step = len(items) / float(count)
+    out: list[dict[str, Any]] = []
+    seen_idx: set[int] = set()
+    for i in range(count):
+        idx = min(len(items) - 1, int(i * step))
+        if idx not in seen_idx:
+            seen_idx.add(idx)
+            out.append(items[idx])
+    return out
+
+
+def plan_candidate_batches(
+    all_candidates: list[dict[str, Any]],
+    target_topic: str,
+    *,
+    batch_size: int = 64,
+    max_batches: int = 3,
+    zone_prioritize: bool = True,
+    max_infobox_in_batch0: int = 10,
+    max_lexical_hoist: int = 10,
+    deep_stratified_in_batch0: int = 12,
+) -> list[list[dict[str, Any]]]:
+    """
+    Build strictly disjoint candidate batches from the FULL page link list:
+      1. Exact canonical target matches anywhere on the page are hoisted to Batch 0 index 0
+         (enabling 0 ms deterministic direct-target clicks even on 1,500-link hub articles).
+      2. Strong lexical-affinity bridges (e.g. `CRISPR-Cas`, `Theory of relativity`, `Apollo program`)
+         are hoisted into Batch 0 so deep-section links are never truncated.
+      3. Batch 0 prioritizes lead paragraphs, caps infobox density so large infoboxes never
+         crowd out body prose, and reserves a stratified slice of deep body links for cross-domain jumps.
+      4. Expansion batches (1..max_batches-1) contain ONLY unseen candidates (zero duplicate re-scoring).
+    """
+    if not all_candidates:
+        return [[]]
+
+    # Deduplicate by canonical normalized target keeping highest-priority visual zone
+    best_by_target: dict[str, tuple[int, int, dict[str, Any]]] = {}
+    for orig_idx, c in enumerate(all_candidates):
+        key = normalize_topic(str(c.get("target") or ""))
+        if not key:
+            continue
+        z_rank = _ZONE_RANK.get(str(c.get("zone") or "body_upper"), 3)
+        prev = best_by_target.get(key)
+        if prev is None or (zone_prioritize and z_rank < prev[0]):
+            best_by_target[key] = (z_rank, orig_idx, c)
+
+    unique_rows = list(best_by_target.values())
+    if zone_prioritize:
+        unique_rows.sort(key=lambda r: (r[0], r[1]))
+    else:
+        unique_rows.sort(key=lambda r: r[1])
+    deduped = [r[2] for r in unique_rows]
+
+    if not zone_prioritize:
+        # Still hoist exact direct target match to index 0 for 0ms deterministic hit
+        norm_t = normalize_topic(target_topic)
+        direct = [
+            c for c in deduped
+            if normalize_topic(str(c.get("target") or "")) == norm_t
+            or normalize_topic(str(c.get("anchor") or "")) == norm_t
+        ]
+        rest = [c for c in deduped if c not in direct]
+        ordered = direct + rest
+        batches = [
+            ordered[i * batch_size : (i + 1) * batch_size]
+            for i in range(max(1, max_batches))
+        ]
+        return [b for b in batches if b] or [[]]
+
+    # Score lexical affinity across the entire article
+    scored = [(lexical_target_affinity(c, target_topic), _ZONE_RANK.get(str(c.get("zone") or "body_upper"), 3), i, c) for i, c in enumerate(deduped)]
+
+    used_keys: set[str] = set()
+    batch0: list[dict[str, Any]] = []
+
+    def _add_to_b0(cand: dict[str, Any]) -> bool:
+        if len(batch0) >= batch_size:
+            return False
+        k = normalize_topic(str(cand.get("target") or ""))
+        if k in used_keys:
+            return False
+        used_keys.add(k)
+        batch0.append(cand)
+        return True
+
+    # 1. Exact canonical matches anywhere on the page
+    for aff, _zr, _i, c in scored:
+        if aff >= 10.0:
+            _add_to_b0(c)
+
+    # 2. Top lexical-affinity bridge matches anywhere on the page
+    lex_hits = [row for row in scored if 1.0 <= row[0] < 10.0]
+    lex_hits.sort(key=lambda r: (-r[0], r[1], r[2]))
+    for _aff, _zr, _i, c in lex_hits[:max_lexical_hoist]:
+        _add_to_b0(c)
+
+    # Partition remaining links by zone
+    rem_lead: list[dict[str, Any]] = []
+    rem_infobox: list[dict[str, Any]] = []
+    rem_upper: list[dict[str, Any]] = []
+    rem_lower: list[dict[str, Any]] = []
+    for c in deduped:
+        k = normalize_topic(str(c.get("target") or ""))
+        if k in used_keys:
+            continue
+        z = str(c.get("zone") or "body_upper")
+        if z in ("lead_visible", "lead_body", "lead_below"):
+            rem_lead.append(c)
+        elif z in ("infobox_top", "infobox"):
+            rem_infobox.append(c)
+        elif z == "body_upper":
+            rem_upper.append(c)
+        else:
+            rem_lower.append(c)
+
+    deep_reserve = min(deep_stratified_in_batch0, len(rem_lower), max(0, batch_size - len(batch0)) // 3)
+    primary_cap = max(len(batch0), batch_size - deep_reserve)
+
+    # 3. Lead paragraphs first
+    for c in rem_lead:
+        if len(batch0) >= primary_cap:
+            break
+        _add_to_b0(c)
+
+    # 4. Capped infobox links (avoid 40-link infoboxes starving body prose)
+    info_added = 0
+    for c in rem_infobox:
+        if len(batch0) >= primary_cap or info_added >= max_infobox_in_batch0:
+            break
+        if _add_to_b0(c):
+            info_added += 1
+
+    # 5. Upper body prose
+    for c in rem_upper:
+        if len(batch0) >= primary_cap:
+            break
+        _add_to_b0(c)
+
+    # 6. Stratified sample across deep body_lower so cross-domain bridges in sections 3+ are seen on call 1
+    if deep_reserve > 0 and len(batch0) < batch_size:
+        for c in _stratified_sample(rem_lower, min(deep_reserve, batch_size - len(batch0))):
+            _add_to_b0(c)
+
+    # 7. Backfill any remaining Batch 0 slots
+    for pool in (rem_lead, rem_upper, rem_lower, rem_infobox):
+        for c in pool:
+            if len(batch0) >= batch_size:
+                break
+            _add_to_b0(c)
+
+    batches: list[list[dict[str, Any]]] = [batch0]
+    if max_batches <= 1:
+        return batches
+
+    # Strictly disjoint expansion batches from remaining candidates
+    remaining: list[dict[str, Any]] = []
+    for pool in (rem_lead, rem_upper, rem_lower, rem_infobox):
+        for c in pool:
+            k = normalize_topic(str(c.get("target") or ""))
+            if k not in used_keys:
+                used_keys.add(k)
+                remaining.append(c)
+
+    extra_budget = max_batches - 1
+    pos = 0
+    for bi in range(extra_budget):
+        rem = remaining[pos:]
+        if not rem:
+            break
+        if bi == extra_budget - 1 and len(rem) > batch_size:
+            half = batch_size // 2
+            head_b = rem[:half]
+            tail = rem[half:]
+            batches.append(head_b + _stratified_sample(tail, batch_size - half))
+        else:
+            batches.append(rem[:batch_size])
+        pos += batch_size
+
+    return batches
+
+
+def plan_backtrack_steps(
+    path_stack: list[tuple[str, float]],
+    tried_from: dict[str, set[str]],
+    *,
+    current_progress: float = 0.0,
+    max_steps: int = 3,
+    stagnant_window: int = 3,
+    stagnant_threshold: float = 0.65,
+) -> tuple[int, str, str]:
+    """
+    Decide how many steps (1..max_steps) to unwind on a dead end:
+      1. Stagnant branch unwind: if the last `stagnant_window` nodes ALL scored below
+         `stagnant_threshold`, unwind back to the deepest ancestor >= threshold (or root).
+      2. Weak/exhausted parent skip: if parent scored below `stagnant_threshold` AND has
+         multiple failed branches (or parent dropped >= 0.25 from grandparent), skip 2 steps.
+      3. Otherwise backtrack 1 step.
+    Returns `(steps_back, reason, target_ancestor_title)`.
+    """
+    if len(path_stack) <= 1:
+        return 0, "", ""
+
+    effective = list(path_stack[:-1]) + [(path_stack[-1][0], float(current_progress))]
+    cap = max(1, min(int(max_steps), len(effective) - 1))
+
+    if len(effective) >= stagnant_window:
+        tail = effective[-stagnant_window:]
+        if all(float(sc) < stagnant_threshold for _, sc in tail):
+            target_idx = 0
+            for idx in range(len(effective) - 2, max(-1, len(effective) - 1 - cap) - 1, -1):
+                if float(effective[idx][1]) >= stagnant_threshold:
+                    target_idx = idx
+                    break
+            else:
+                target_idx = max(0, len(effective) - 1 - cap)
+            steps = max(1, min(cap, (len(effective) - 1) - target_idx))
+            return steps, f"stagnant branch ({steps} hops < {stagnant_threshold})", effective[target_idx][0]
+
+    if len(effective) >= 3 and cap >= 2:
+        parent_title, parent_prog = effective[-2]
+        grand_prog = effective[-3][1]
+        tried_n = len(tried_from.get(parent_title.strip().lower(), ()))
+        if float(parent_prog) < stagnant_threshold and (tried_n >= 2 or float(grand_prog) >= float(parent_prog) + 0.25):
+            best_idx = len(effective) - 3
+            best_prog = float(grand_prog)
+            min_idx = max(0, len(effective) - 1 - cap)
+            for idx in range(len(effective) - 3, min_idx - 1, -1):
+                if float(effective[idx][1]) > best_prog + 0.15:
+                    best_prog = float(effective[idx][1])
+                    best_idx = idx
+            steps = max(2, min(cap, (len(effective) - 1) - best_idx))
+            return steps, f"skipping weak/exhausted parent '{parent_title}' ({steps} steps)", effective[best_idx][0]
+
+    return 1, "single step back", effective[-2][0]
 
 
 def rank_candidates_with_zone_bias(
@@ -229,7 +567,7 @@ def rank_candidates_with_zone_bias(
             adj = max(0.0, adj - infobox_penalty)
         elif zone in ("body_lower", "lead_below"):
             adj = max(0.0, adj - 0.02)
-        ranked.append({
+        row = {
             "key": key,
             "index": idx,
             "anchor": c["anchor"],
@@ -237,7 +575,10 @@ def rank_candidates_with_zone_bias(
             "zone": zone,
             "prob": round(prob, 4),
             "adjusted_score": round(adj, 4),
-        })
+        }
+        if "pathname" in c:
+            row["pathname"] = c["pathname"]
+        ranked.append(row)
     ranked.sort(key=lambda x: (x["adjusted_score"], x["prob"]), reverse=True)
     return ranked
 
@@ -287,19 +628,28 @@ def route_decision(
         action = "arrived"
         chosen = None
         reason = f"arrived noul p={p_arrived:.3f} >= {arrived_cutoff}"
-    # 2. Regression / dead-end backtrack check
+    # 2. Regression / dead-end check: if more unseen batches exist on this page,
+    #    expand FIRST before giving up on a hub article (e.g. United States -> Apollo 11)!
     elif (
         can_backtrack
         and parent_progress is not None
         and (progress_score <= parent_progress - backtrack_progress_drop)
         and (pick_choice == "other" or pick_conf < BACKTRACK_OVERRIDE_PICK_CONF)
     ):
-        action = "backtrack"
-        chosen = None
-        reason = (
-            f"progress regressed ({progress_score:.2f} vs parent {parent_progress:.2f}) "
-            f"and pick={pick_choice}({pick_conf:.2f}) < {BACKTRACK_OVERRIDE_PICK_CONF}"
-        )
+        if has_more_links:
+            action = "expand_links"
+            chosen = None
+            reason = (
+                f"progress dipped ({progress_score:.2f} vs parent {parent_progress:.2f}) "
+                f"with weak batch pick={pick_choice}({pick_conf:.2f}); expanding unseen links before backtracking"
+            )
+        else:
+            action = "backtrack"
+            chosen = None
+            reason = (
+                f"progress regressed ({progress_score:.2f} vs parent {parent_progress:.2f}) "
+                f"and pick={pick_choice}({pick_conf:.2f}) < {BACKTRACK_OVERRIDE_PICK_CONF}"
+            )
     # 3. Confident choice (explicitly never auto-action `other`)
     elif pick_choice != "other" and pick_conf >= pick_cutoff:
         idx = int(pick_choice[1:])
@@ -328,13 +678,14 @@ def route_decision(
             f"split-mass pick={pick_choice}({pick_conf:.3f}); top ranked "
             f"'{chosen['anchor']}' -> '{chosen['target']}' (p={top_link['prob']:.3f})"
         )
-    # 5. `other` chosen: if an above-fold candidate still carries meaningful probability mass
-    # (>= expand_max_prob), prefer clicking that fast above-fold bridge over paying scroll/find-jump cost!
+    # 5. `other` chosen: only short-circuit expansion to an above-fold bridge when `other`
+    #    is NOT overwhelmingly dominant (p_other < 0.65 or top_link >= 25% of p_other).
     elif (
         has_more_links
         and top_link is not None
         and top_link["prob"] >= expand_max_prob
         and top_link["zone"] in ("lead_visible", "lead_body", "infobox_top")
+        and (p_other < 0.65 or top_link["prob"] >= 0.25 * p_other)
     ):
         chosen = candidates[top_link["index"]]
         action = "click_link"
@@ -455,6 +806,8 @@ def decide_hop(
                 "prob": 1.0,
                 "adjusted_score": 1.0,
             }
+            if "pathname" in c:
+                ranked_item["pathname"] = c["pathname"]
             return {
                 "action": "click_link",
                 "chosen": c,
@@ -507,3 +860,162 @@ def decide_hop(
         lead_bonus=lead_bonus,
         infobox_penalty=infobox_penalty,
     )
+
+
+def decide_hop_from_pool(
+    *,
+    page_title: str,
+    page_extract: str,
+    target_topic: str,
+    all_candidates: list[dict[str, Any]],
+    api_key: str,
+    can_backtrack: bool = False,
+    parent_progress: float | None = None,
+    batch_size: int = 64,
+    max_batches: int = 3,
+    zone_prioritize: bool = True,
+    max_infobox_in_batch0: int = 10,
+    max_lexical_hoist: int = 10,
+    deep_stratified_in_batch0: int = 12,
+    arrived_cutoff: float = ARRIVED_CUTOFF,
+    pick_cutoff: float = PICK_CUTOFF,
+    prob_backup_min: float = PROB_BACKUP_MIN,
+    expand_max_prob: float = 0.10,
+    backtrack_progress_drop: float = BACKTRACK_PROGRESS_DROP,
+    lead_bonus: float = 0.04,
+    infobox_penalty: float = 0.03,
+    call_fn=call_gemini_decisions,
+) -> dict[str, Any]:
+    """
+    Full-page multi-batch navigation decision using `plan_candidate_batches` + `decide_hop`:
+      - Deterministic exact arrival / full-page direct-target check (0 ms, 0 API calls).
+      - Strictly disjoint batches (never re-scores rejected Batch 0 links).
+      - Tracks globally best backup candidates across all evaluated batches and aggregates
+        API calls, latency, and token usage (strictly enforcing 0 LLM output tokens).
+    """
+    norm_page = normalize_topic(page_title)
+    norm_target = normalize_topic(target_topic)
+    if norm_page == norm_target:
+        dec = decide_hop(
+            page_title=page_title,
+            page_extract=page_extract,
+            target_topic=target_topic,
+            candidates=[],
+            api_key=api_key,
+            call_fn=call_fn,
+        )
+        dec["decision_calls"] = 0
+        dec["batches_evaluated"] = 0
+        dec["expanded"] = False
+        dec["total_input_tokens"] = 0
+        dec["total_output_tokens"] = 0
+        return dec
+
+    batches = plan_candidate_batches(
+        all_candidates,
+        target_topic,
+        batch_size=batch_size,
+        max_batches=max_batches,
+        zone_prioritize=zone_prioritize,
+        max_infobox_in_batch0=max_infobox_in_batch0,
+        max_lexical_hoist=max_lexical_hoist,
+        deep_stratified_in_batch0=deep_stratified_in_batch0,
+    )
+
+    decision_calls = 0
+    total_input_tokens = 0
+    total_output_tokens = 0
+    total_latency_ms = 0.0
+    all_ranked: list[dict[str, Any]] = []
+    cand_by_key: dict[str, dict[str, Any]] = {}
+    best_dec: dict[str, Any] | None = None
+    batches_evaluated = 0
+
+    for b_idx, batch in enumerate(batches):
+        has_more = (b_idx + 1) < len(batches)
+        for c in batch:
+            cand_by_key.setdefault(normalize_topic(str(c.get("target") or "")), c)
+        dec = decide_hop(
+            page_title=page_title,
+            page_extract=page_extract,
+            target_topic=target_topic,
+            candidates=batch,
+            api_key=api_key,
+            can_backtrack=can_backtrack,
+            parent_progress=parent_progress,
+            has_more_links=has_more,
+            arrived_cutoff=arrived_cutoff,
+            pick_cutoff=pick_cutoff,
+            prob_backup_min=prob_backup_min,
+            expand_max_prob=expand_max_prob,
+            backtrack_progress_drop=backtrack_progress_drop,
+            lead_bonus=lead_bonus,
+            infobox_penalty=infobox_penalty,
+            call_fn=call_fn,
+        )
+        batches_evaluated += 1
+        total_latency_ms += float(dec.get("latency_ms", 0.0))
+        if not dec.get("deterministic"):
+            decision_calls += 1
+            usage = dec.get("usage") or {}
+            total_input_tokens += int(usage.get("total_input_tokens", 0) or 0)
+            out_tok = int(usage.get("total_output_tokens", 0) or 0)
+            if out_tok != 0:
+                raise RuntimeError(f"Decision-model invariant violated: output_tokens={out_tok} != 0")
+            total_output_tokens += out_tok
+        all_ranked.extend(dec.get("ranked") or [])
+        best_dec = dec
+        if dec["action"] in ("arrived", "click_link", "backtrack", "stuck"):
+            break
+
+    assert best_dec is not None
+
+    # Deduplicate merged ranked list across all evaluated batches by canonical target
+    dedup_ranked: dict[str, dict[str, Any]] = {}
+    for rk in all_ranked:
+        k = normalize_topic(str(rk.get("target") or ""))
+        if not k:
+            continue
+        prev = dedup_ranked.get(k)
+        if prev is None or float(rk.get("prob", 0.0)) > float(prev.get("prob", 0.0)):
+            dedup_ranked[k] = rk
+    merged_ranked = sorted(
+        dedup_ranked.values(),
+        key=lambda r: (float(r.get("prob", 0.0)), float(r.get("adjusted_score", 0.0))),
+        reverse=True,
+    )
+
+    # If the final batch fell back to a weak click_link after expansion, promote a stronger earlier-batch candidate
+    if (
+        batches_evaluated > 1
+        and best_dec["action"] == "click_link"
+        and not best_dec.get("deterministic")
+        and merged_ranked
+        and best_dec.get("chosen") is not None
+    ):
+        chosen_k = normalize_topic(str(best_dec["chosen"].get("target") or ""))
+        chosen_prob = float(dedup_ranked.get(chosen_k, {}).get("prob", 0.0))
+        best_global = merged_ranked[0]
+        if float(best_global.get("prob", 0.0)) > chosen_prob + 0.03:
+            promoted = cand_by_key.get(normalize_topic(str(best_global.get("target") or "")))
+            if promoted is not None:
+                best_dec = dict(best_dec)
+                best_dec["chosen"] = promoted
+                best_dec["reason"] = (
+                    f"cross-batch promoted '{promoted['anchor']}' -> '{promoted['target']}' "
+                    f"(p={best_global['prob']:.3f} > final-batch p={chosen_prob:.3f})"
+                )
+
+    out = dict(best_dec)
+    out["ranked"] = merged_ranked[:8]
+    out["latency_ms"] = round(total_latency_ms, 1)
+    out["decision_calls"] = decision_calls
+    out["batches_evaluated"] = batches_evaluated
+    out["expanded"] = batches_evaluated > 1
+    out["total_input_tokens"] = total_input_tokens
+    out["total_output_tokens"] = total_output_tokens
+    out["usage"] = {
+        "total_input_tokens": total_input_tokens,
+        "total_output_tokens": total_output_tokens,
+    }
+    return out

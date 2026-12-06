@@ -32,6 +32,8 @@ SAMPLE_HTML = """
   <p>Includes <a href="/wiki/UNESCO">UNESCO</a>.</p>
   <h2>Specialized agencies</h2>
   <p>Includes <a href="/wiki/Food_and_Agriculture_Organization">FAO</a>.</p>
+  <div class="mw-collapsed"><a href="/wiki/Collapsed_Noise">Collapsed Noise</a></div>
+  <p>Has a <a class="new" href="/wiki/Redlink_Page">redlink</a>.</p>
   <div class="navbox"><a href="/wiki/Navbox_Noise">Navbox Noise</a></div>
 </div></div>
 </body></html>
@@ -44,6 +46,8 @@ def test_zone_parser_prioritizes_lead_body_and_strips_navbox():
     assert "intergovernmental organization" in extract
     by_target = {lk.target: lk for lk in links}
     assert "Navbox Noise" not in by_target
+    assert "Collapsed Noise" not in by_target
+    assert "Redlink Page" not in by_target
     assert "Citation needed" not in by_target
     assert by_target["Agriculture"].zone == "lead_visible"
     assert by_target["Latin America"].zone == "lead_visible"
@@ -225,6 +229,15 @@ def test_snap_click_to_blue_link_moves_off_black_text_onto_blue_link():
     cx, cy, snapped = snap_click_to_blue_link(img, 30, 20, 230, 58)
     assert snapped is True
     assert 40 <= cx <= 100 and 30 <= cy <= 48, (cx, cy)
+
+    # Also snaps onto classic visited purple (#663366) Wikipedia links
+    img_v = Image.new("RGB", (300, 80), (255, 255, 255))
+    dv = ImageDraw.Draw(img_v)
+    dv.rectangle([40, 30, 100, 48], fill=(102, 51, 102))
+    dv.rectangle([120, 30, 220, 48], fill=(32, 33, 34))
+    vcx, vcy, vsnapped = snap_click_to_blue_link(img_v, 30, 20, 230, 58)
+    assert vsnapped is True
+    assert 40 <= vcx <= 100 and 30 <= vcy <= 48, (vcx, vcy)
 
 
 def test_wiki_runner_hud_shield_rejects_capsule_self_click():

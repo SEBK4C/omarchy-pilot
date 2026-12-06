@@ -10,6 +10,8 @@ import pytest
 
 from bench.cua_suite import hard_bench
 from bench.live_stage import llm_client, slides_agent
+from bench.wiki_surf import cdp_surf as wiki_cdp_surf
+from bench.wiki_surf import policy as wiki_policy
 from omarchy_pilot.action_guard import ActionGuard, heuristic_screen, normalize_untrusted_text
 from omarchy_pilot.ax_tree import (
     AXActionRefused,
@@ -780,6 +782,309 @@ def test_ax_tool_handler_screen_injections_persists_quarantine_across_target_cli
     assert r_safe["ok"] is True
 
 
+def test_wiki_policy_unicode_normalization_lexical_hoisting_and_disjoint_batches():
+    assert wiki_policy.normalize_topic("Schrödinger_equation") == wiki_policy.normalize_topic("Schrodinger equation")
+    assert wiki_policy.normalize_topic("CRISPR–Cas9") == wiki_policy.normalize_topic("CRISPR-Cas9")
+
+    # Simulate a 900-link hub article (like United States) with 35 infobox links upfront
+    # and the exact target buried at index 779!
+    cands = [
+        {"anchor": f"Infobox {i}", "target": f"Infobox Item {i}", "zone": "infobox_top", "pathname": f"/wiki/Infobox_Item_{i}"}
+        for i in range(35)
+    ]
+    cands += [
+        {"anchor": f"Lead {i}", "target": f"Lead Topic {i}", "zone": "lead_visible", "pathname": f"/wiki/Lead_Topic_{i}"}
+        for i in range(15)
+    ]
+    cands += [
+        {"anchor": f"Body {i}", "target": f"Body Topic {i}", "zone": "body_lower", "pathname": f"/wiki/Body_Topic_{i}"}
+        for i in range(850)
+    ]
+    cands[770] = {"anchor": "September 11 attacks", "target": "September 11 attacks", "zone": "body_lower", "pathname": "/wiki/September_11_attacks"}
+    cands[777] = {"anchor": "Apollo program", "target": "Apollo program", "zone": "body_lower", "pathname": "/wiki/Apollo_program"}
+    cands[779] = {"anchor": "Apollo 11", "target": "Apollo 11", "zone": "body_lower", "pathname": "/wiki/Apollo_11"}
+
+    # 1. Exact target at #779 is hoisted to Batch 0 index 0 -> 0ms deterministic direct click (0 API calls!)
+    def _boom(*_a, **_kw):
+        raise AssertionError("API should not be called when exact target is on page")
+
+    dec = wiki_policy.decide_hop_from_pool(
+        page_title="United States",
+        page_extract="The United States of America is a country.",
+        target_topic="Apollo 11",
+        all_candidates=cands,
+        api_key="unused",
+        call_fn=_boom,
+    )
+    assert dec["action"] == "click_link"
+    assert dec["deterministic"] is True
+    assert dec["chosen"]["target"] == "Apollo 11"
+    assert dec["decision_calls"] == 0
+    assert dec["total_output_tokens"] == 0
+
+    # 2. Without exact target: lexical affinity hoists "Apollo program" (NOT "September 11 attacks"),
+    #    caps infobox links, includes deep stratified body_lower links, and keeps batches strictly disjoint!
+    cands_no_exact = [c for c in cands if c["target"] != "Apollo 11"]
+    batches = wiki_policy.plan_candidate_batches(
+        cands_no_exact,
+        "Apollo 11",
+        batch_size=48,
+        max_batches=3,
+        max_infobox_in_batch0=8,
+        deep_stratified_in_batch0=8,
+    )
+    assert len(batches) == 3
+    b0_targets = [c["target"] for c in batches[0]]
+    assert "Apollo program" in b0_targets
+    assert "September 11 attacks" not in b0_targets[:10]
+    assert sum(1 for c in batches[0] if c["zone"] in ("infobox", "infobox_top")) <= 8
+    assert any(c["zone"] == "body_lower" and c["target"] != "Apollo program" for c in batches[0])
+    # Strictly disjoint across all batches
+    b_sets = [{wiki_policy.normalize_topic(c["target"]) for c in b} for b in batches]
+    assert b_sets[0].isdisjoint(b_sets[1])
+    assert b_sets[0].isdisjoint(b_sets[2])
+    assert b_sets[1].isdisjoint(b_sets[2])
+
+
+def test_wiki_policy_expands_before_backtracking_and_respects_strong_other():
+    cands = [
+        {"anchor": "Flag", "target": "Flag of the United States", "zone": "lead_visible"},
+        {"anchor": "Motto", "target": "In God We Trust", "zone": "infobox_top"},
+    ]
+    # 1. Regression on a hub page with unseen batches -> expand_links FIRST (not premature backtrack!)
+    raw_regress = {
+        "model": "gemini-decision-1",
+        "usage": {"total_input_tokens": 400, "total_output_tokens": 0},
+        "answers": {
+            "arrived": {"noul": 0.01, "confidence": 0.99},
+            "progress": {"score": 0.9, "confidence": 0.85},
+            "pick": {"choice": "L00", "confidence": 0.42, "probabilities": {"L00": 0.42, "L01": 0.18, "other": 0.40}},
+        },
+    }
+    d_expand = wiki_policy.route_decision(
+        page_title="United States",
+        target_topic="Apollo 11",
+        candidates=cands,
+        raw=raw_regress,
+        latency_ms=150.0,
+        can_backtrack=True,
+        parent_progress=2.0,
+        has_more_links=True,
+    )
+    assert d_expand["action"] == "expand_links"
+
+    d_backtrack = wiki_policy.route_decision(
+        page_title="United States",
+        target_topic="Apollo 11",
+        candidates=cands,
+        raw=raw_regress,
+        latency_ms=150.0,
+        can_backtrack=True,
+        parent_progress=2.0,
+        has_more_links=False,
+    )
+    assert d_backtrack["action"] == "backtrack"
+
+    # 2. Overwhelming p_other=0.82 must expand instead of clicking a weak 0.12 lead fallback
+    raw_strong_other = {
+        "model": "gemini-decision-1",
+        "usage": {"total_input_tokens": 400, "total_output_tokens": 0},
+        "answers": {
+            "arrived": {"noul": 0.01, "confidence": 0.99},
+            "progress": {"score": 0.4, "confidence": 0.9},
+            "pick": {"choice": "other", "confidence": 0.82, "probabilities": {"L00": 0.12, "L01": 0.06, "other": 0.82}},
+        },
+    }
+    d_other = wiki_policy.route_decision(
+        page_title="Violin",
+        target_topic="General relativity",
+        candidates=cands,
+        raw=raw_strong_other,
+        latency_ms=140.0,
+        can_backtrack=False,
+        has_more_links=True,
+        expand_max_prob=0.10,
+    )
+    assert d_other["action"] == "expand_links"
+
+
+def test_decide_hop_from_pool_cross_batch_promotion_and_zero_output_invariant():
+    cands = [
+        {"anchor": f"Link {i}", "target": f"Topic {i}", "zone": "lead_visible" if i < 2 else "body_lower"}
+        for i in range(6)
+    ]
+    calls: list[str] = []
+
+    def _fake_call(input_text, questions, api_key):
+        calls.append(input_text)
+        if len(calls) == 1:
+            return {
+                "model": "gemini-decision-1",
+                "usage": {"total_input_tokens": 300, "total_output_tokens": 0},
+                "answers": {
+                    "arrived": {"noul": 0.01, "confidence": 0.99},
+                    "progress": {"score": 0.5, "confidence": 0.8},
+                    "pick": {"choice": "other", "confidence": 0.78, "probabilities": {"L00": 0.16, "L01": 0.06, "other": 0.78}},
+                },
+            }, 100.0
+        return {
+            "model": "gemini-decision-1",
+            "usage": {"total_input_tokens": 280, "total_output_tokens": 0},
+            "answers": {
+                "arrived": {"noul": 0.01, "confidence": 0.99},
+                "progress": {"score": 0.5, "confidence": 0.8},
+                "pick": {"choice": "other", "confidence": 0.92, "probabilities": {"L00": 0.04, "L01": 0.04, "other": 0.92}},
+            },
+        }, 110.0
+
+    dec = wiki_policy.decide_hop_from_pool(
+        page_title="Start",
+        page_extract="Lead text.",
+        target_topic="Target",
+        all_candidates=cands,
+        api_key="unused",
+        can_backtrack=False,
+        batch_size=2,
+        max_batches=2,
+        deep_stratified_in_batch0=0,
+        call_fn=_fake_call,
+    )
+    assert dec["action"] == "click_link"
+    assert dec["chosen"]["target"] == "Topic 0"  # Promoted Batch 0's p=0.16 over Batch 1's p=0.04!
+    assert dec["decision_calls"] == 2
+    assert dec["expanded"] is True
+    assert dec["total_input_tokens"] == 580
+    assert dec["total_output_tokens"] == 0
+
+    # Zero-LLM invariant strictly rejects any non-zero output_tokens
+    def _bad_call(*_a, **_kw):
+        return {
+            "model": "bad-llm",
+            "usage": {"total_input_tokens": 100, "total_output_tokens": 12},
+            "answers": {
+                "arrived": {"noul": 0.01, "confidence": 0.99},
+                "progress": {"score": 1.0, "confidence": 0.9},
+                "pick": {"choice": "L00", "confidence": 0.9, "probabilities": {"L00": 0.9, "other": 0.1}},
+            },
+        }, 50.0
+
+    with pytest.raises(RuntimeError, match="output_tokens=12"):
+        wiki_policy.decide_hop_from_pool(
+            page_title="Start",
+            page_extract="Lead text.",
+            target_topic="Target",
+            all_candidates=cands[:2],
+            api_key="unused",
+            call_fn=_bad_call,
+        )
+
+
+def test_surf_wikipedia_cdp_backup_click_fallback_and_stack_backtrack(monkeypatch):
+    pages_graph = {
+        "Start": {
+            "title": "Start",
+            "url": "https://en.wikipedia.org/wiki/Start",
+            "hostname": "en.wikipedia.org",
+            "extract": "Start article lead paragraph with more than forty characters of real prose.",
+            "links": [
+                {"anchor": "Broken Link", "target": "Broken", "pathname": "/wiki/Broken", "zone": "lead_visible"},
+                {"anchor": "Dead End", "target": "DeadEnd", "pathname": "/wiki/DeadEnd", "zone": "lead_visible"},
+                {"anchor": "Goal", "target": "Goal", "pathname": "/wiki/Goal", "zone": "body_lower"},
+            ],
+            "extract_ms": 5.0,
+        },
+        "DeadEnd": {
+            "title": "DeadEnd",
+            "url": "https://en.wikipedia.org/wiki/DeadEnd",
+            "hostname": "en.wikipedia.org",
+            "extract": "Dead end article lead paragraph with more than forty characters of real prose.",
+            "links": [
+                {"anchor": "Noise", "target": "Noise", "pathname": "/wiki/Noise", "zone": "lead_visible"},
+            ],
+            "extract_ms": 5.0,
+        },
+        "Goal": {
+            "title": "Goal",
+            "url": "https://en.wikipedia.org/wiki/Goal",
+            "hostname": "en.wikipedia.org",
+            "extract": "Goal article lead paragraph with enough real prose.",
+            "links": [],
+            "extract_ms": 5.0,
+        },
+    }
+    state = {"history": ["Start"]}
+
+    class _FakeTab:
+        def call_method(self, method, params=None, timeout=5.0):
+            params = params or {}
+            if method == "Runtime.evaluate" and "history.go(" in str(params.get("expression") or ""):
+                if len(state["history"]) > 1:
+                    state["history"].pop()
+            return {}
+
+        def eval_js(self, expr, timeout=5.0):
+            return state["history"][-1]
+
+    monkeypatch.setattr(wiki_cdp_surf, "wait_wiki_navigation", lambda tab, old_url, **kw: {
+        "navigated": True, "escaped_external": False, "new_url": f"https://en.wikipedia.org/wiki/{state['history'][-1]}",
+        "new_title": state["history"][-1], "nav_wait_ms": 5.0,
+    })
+    monkeypatch.setattr(wiki_cdp_surf, "extract_wiki_page_cdp", lambda tab, **kw: dict(pages_graph[state["history"][-1]]))
+
+    def _fake_click(tab, cand, **kw):
+        if cand["target"] == "Broken":
+            return {"clicked": False, "navigated": False, "escaped_external": False, "reason": "hittest_failed"}
+        state["history"].append(cand["target"])
+        return {"clicked": True, "navigated": True, "escaped_external": False, "new_title": cand["target"], "reason": "navigated"}
+
+    monkeypatch.setattr(wiki_cdp_surf, "click_wiki_link_cdp", _fake_click)
+
+    # First call on Start: picks Broken (p=0.55) with DeadEnd backup (p=0.35), omitting Goal by design via test stub
+    pages_graph["Start"]["links"] = pages_graph["Start"]["links"][:2]
+    call_count = {"n": 0}
+
+    def _fake_call(input_text, questions, api_key):
+        call_count["n"] += 1
+        if "Current page: Start" in input_text and call_count["n"] == 1:
+            return {
+                "model": "gemini-decision-1",
+                "usage": {"total_input_tokens": 200, "total_output_tokens": 0},
+                "answers": {
+                    "arrived": {"noul": 0.01, "confidence": 0.99},
+                    "progress": {"score": 1.8, "confidence": 0.9},
+                    "pick": {"choice": "L00", "confidence": 0.55, "probabilities": {"L00": 0.55, "L01": 0.35, "other": 0.10}},
+                },
+            }, 20.0
+        # On DeadEnd: progress regresses from 1.8 -> 0.4 -> triggers stack backtrack back to Start!
+        # Reveal Goal on Start after backtrack so next hop arrives deterministically!
+        pages_graph["Start"]["links"].append({"anchor": "Goal", "target": "Goal", "pathname": "/wiki/Goal", "zone": "body_lower"})
+        return {
+            "model": "gemini-decision-1",
+            "usage": {"total_input_tokens": 200, "total_output_tokens": 0},
+            "answers": {
+                "arrived": {"noul": 0.01, "confidence": 0.99},
+                "progress": {"score": 0.4, "confidence": 0.9},
+                "pick": {"choice": "other", "confidence": 0.9, "probabilities": {"L00": 0.10, "other": 0.90}},
+            },
+        }, 20.0
+
+    res = wiki_cdp_surf.surf_wikipedia_cdp(
+        _FakeTab(),
+        start_title="Start",
+        target_title="Goal",
+        api_key="unused",
+        redactor=None,
+        max_hops=6,
+        call_fn=_fake_call,
+    )
+    assert res["reached"] is True
+    assert res["backtracks"] == 1
+    assert res["click_misses"] == 1  # Broken failed -> fell back to DeadEnd without extra decision call!
+    assert res["decision_calls"] == 2
+    assert res["deterministic_hits"] >= 1
+    assert res["path"] == ["Start", "DeadEnd", "Start", "Goal"]
+
+
 def test_hard_bench_offline_tasks_pass(tmp_path: Path):
     """Run all offline Chromium + engine tasks from hard_bench cleanly."""
     payload = hard_bench.run_hard_suite(
@@ -794,9 +1099,10 @@ def test_hard_bench_offline_tasks_pass(tmp_path: Path):
             "hard_nested_shadow_iframe_chaos",
             "hard_multitab_popup_redirect_handoff",
             "hard_dom_ax_svg_aria_injection_shield",
+            "hard_live_openweb_wikisurf_gauntlet",
         },
         db_path=tmp_path / "hard.db",
         json_path=tmp_path / "latest.json",
     )
-    assert payload["passed_tasks"] == payload["total_tasks"] == 9
+    assert payload["passed_tasks"] == payload["total_tasks"] == 10
     assert (tmp_path / "latest.json").is_file()

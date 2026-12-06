@@ -37,6 +37,9 @@ from .policy import (
     PICK_CUTOFF,
     PROB_BACKUP_MIN,
     decide_hop,
+    lexical_target_affinity,
+    normalize_topic,
+    plan_backtrack_steps,
     resolve_gemini_decisions_key,
 )
 from .wiki_client import FastWikiClient, WikiLink
@@ -378,8 +381,12 @@ def snap_click_to_blue_link(
     if arr.ndim != 3 or arr.shape[2] < 3:
         return cx, cy, False
     r, g, b = arr[:, :, 0], arr[:, :, 1], arr[:, :, 2]
-    # Standard Wikipedia blue (#3366cc / #0645ad) or visited purple (#6b4ba1 / #795cb2) text on light bg
-    blue_mask = ((b - r) >= 34) & (b >= 110) & (r <= 175) & ((r + g + b) < 640)
+    # Standard Wikipedia blue (#3366cc / #0645ad), dark-mode blue (#6b9eff),
+    # or visited purple (#663366 / #6b4ba1 / #795cb2) text
+    blue_mask = (
+        (((b - r) >= 34) & (b >= 110) & (r <= 175) & ((r + g + b) < 640))
+        | (((b - g) >= 30) & ((r - g) >= 24) & (b >= 90) & ((r + g + b) < 520))
+    )
     ys, xs = np.nonzero(blue_mask)
     if len(xs) < 6:
         return cx, cy, False
@@ -599,64 +606,6 @@ def _scroll_chromium(pilot: OmarchyPilot, delta: int = -7) -> float:
     )
     time.sleep(0.22)
     return (time.perf_counter() - t0) * 1000.0
-
-
-def plan_backtrack_steps(
-    path_stack: list[tuple[str, float]],
-    tried_from: dict[str, set[str]],
-    *,
-    current_progress: float = 0.0,
-    max_steps: int = 3,
-    stagnant_window: int = 3,
-    stagnant_threshold: float = 0.65,
-) -> tuple[int, str, str]:
-    """
-    Decide how many steps (1..max_steps) to unwind on a dead end:
-      1. Stagnant branch unwind: if the last `stagnant_window` nodes ALL scored below
-         `stagnant_threshold`, unwind back to the deepest ancestor >= threshold (or root).
-      2. Weak/exhausted parent skip: if parent scored below `stagnant_threshold` AND has
-         multiple failed branches (or parent dropped >= 0.25 from grandparent), skip 2 steps.
-      3. Otherwise backtrack 1 step.
-    Returns `(steps_back, reason, target_ancestor_title)`.
-    """
-    if len(path_stack) <= 1:
-        return 0, "", ""
-
-    effective = list(path_stack[:-1]) + [(path_stack[-1][0], float(current_progress))]
-    cap = max(1, min(int(max_steps), len(effective) - 1))
-
-    # 1. Stagnant branch check across trailing window
-    if len(effective) >= stagnant_window:
-        tail = effective[-stagnant_window:]
-        if all(float(sc) < stagnant_threshold for _, sc in tail):
-            target_idx = 0
-            for idx in range(len(effective) - 2, max(-1, len(effective) - 1 - cap) - 1, -1):
-                if float(effective[idx][1]) >= stagnant_threshold:
-                    target_idx = idx
-                    break
-            else:
-                target_idx = max(0, len(effective) - 1 - cap)
-            steps = max(1, min(cap, (len(effective) - 1) - target_idx))
-            return steps, f"stagnant branch ({steps} hops < {stagnant_threshold})", effective[target_idx][0]
-
-    # 2. Weak/exhausted parent skip
-    if len(effective) >= 3 and cap >= 2:
-        parent_title, parent_prog = effective[-2]
-        grand_prog = effective[-3][1]
-        tried_n = len(tried_from.get(parent_title.strip().lower(), ()))
-        if float(parent_prog) < stagnant_threshold and (tried_n >= 2 or float(grand_prog) >= float(parent_prog) + 0.25):
-            # Look back up to `cap` for best ancestor
-            best_idx = len(effective) - 3
-            best_prog = float(grand_prog)
-            min_idx = max(0, len(effective) - 1 - cap)
-            for idx in range(len(effective) - 3, min_idx - 1, -1):
-                if float(effective[idx][1]) > best_prog + 0.15:
-                    best_prog = float(effective[idx][1])
-                    best_idx = idx
-            steps = max(2, min(cap, (len(effective) - 1) - best_idx))
-            return steps, f"skipping weak/exhausted parent '{parent_title}' ({steps} steps)", effective[best_idx][0]
-
-    return 1, "single step back", effective[-2][0]
 
 
 def _backtrack_browser(
@@ -977,12 +926,22 @@ def run_episode(
             # (lead_visible + infobox_top, plus direct target match if present anywhere on the page)
             # so gemini-decision-1 picks immediately clickable links at scroll=0!
             if profile.above_fold_batch0:
-                norm_t = target_topic.strip().lower()
-                direct = [c for c in cands_all if c["target"].lower() == norm_t or c["anchor"].lower() == norm_t]
-                above = [c for c in cands_all if c.get("zone") in ("lead_visible", "infobox_top") and c not in direct]
-                below = [c for c in cands_all if c not in direct and c not in above]
+                norm_t = normalize_topic(target_topic)
+                direct = [
+                    c for c in cands_all
+                    if normalize_topic(c["target"]) == norm_t or normalize_topic(c["anchor"]) == norm_t
+                ]
+                lex = sorted(
+                    [c for c in cands_all if c not in direct and lexical_target_affinity(c, target_topic) >= 1.0],
+                    key=lambda c: -lexical_target_affinity(c, target_topic),
+                )[:8]
+                hoisted = direct + lex
+                hoisted_ids = {id(c) for c in hoisted}
+                above = [c for c in cands_all if c.get("zone") in ("lead_visible", "infobox_top") and id(c) not in hoisted_ids]
+                above_ids = {id(c) for c in above}
+                below = [c for c in cands_all if id(c) not in hoisted_ids and id(c) not in above_ids]
                 batches = []
-                b0 = (direct + above)[: profile.batch_size]
+                b0 = (hoisted + above)[: profile.batch_size]
                 if b0:
                     batches.append(b0)
                 if below and profile.max_batches > 1:

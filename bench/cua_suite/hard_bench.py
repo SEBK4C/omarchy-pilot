@@ -73,7 +73,8 @@ from bench.live_stage.podcast_catalog import all_episodes
 from bench.live_stage.speaker_diarizer import diarize_transcript_window
 from bench.live_stage.transcript_clock import TRANSCRIPT_DIR
 from bench.live_stage.v10_policy import explain_v10_chapter_policy
-from bench.wiki_surf.policy import decide_hop
+from bench.wiki_surf.cdp_surf import click_wiki_link_cdp, extract_wiki_page_cdp, surf_wikipedia_cdp
+from bench.wiki_surf.policy import decide_hop, decide_hop_from_pool
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_HARD_DB = REPO_ROOT / "runs" / "cua_hard" / "hard_bench.db"
@@ -933,6 +934,118 @@ def _build_hard_pages() -> dict[str, str]:
         """,
     )
 
+    # 11. E3: Adversarial Wikipedia DOM & Link Click Reliability Gauntlet
+    # Exercises Parsoid empty <p class="mw-empty-elt">, 18-link infobox + sidebar BEFORE lead <p>,
+    # redlink + navbox + citation exclusions, hidden .mw-collapsed duplicate link before visible link,
+    # multi-line wrapped non-ASCII link (/wiki/Schr%C3%B6dinger_equation), sticky 64px header,
+    # fundraising banner, .mwe-popups hover occlusion, and off-domain external trap escape.
+    infobox_rows = "\n".join(
+        f'<tr><th>Meta {i}</th><td><a href="/wiki/Infobox_Item_{i}">Infobox Item {i}</a></td></tr>'
+        for i in range(1, 19)
+    )
+    e3_wiki_gauntlet = _html(
+        "Bonsai - Wikipedia",
+        f"""
+        <header class="vector-sticky-header" style="position:fixed;top:0;left:0;right:0;height:64px;background:#0f172a;color:#f8fafc;z-index:80;display:flex;align-items:center;padding:0 20px;">
+          <span>Wikipedia Sticky Navigation Header</span>
+        </header>
+        <div id="wmde-banner-app" style="position:fixed;top:64px;left:0;right:0;height:96px;background:#fef3c7;border-bottom:2px solid #d97706;z-index:70;padding:12px 24px;">
+          <strong>Support Wikipedia</strong>
+          <button type="button" id="close-banner" onclick="this.parentElement.style.display='none'">Close</button>
+        </div>
+        <main style="margin-top:80px;padding:16px 32px;max-width:980px;">
+          <h1 id="firstHeading">Bonsai</h1>
+          <div id="mw-content-text">
+            <div class="mw-parser-output">
+              <section data-mw-section-id="0">
+                <table class="infobox" style="float:right;width:240px;border:1px solid #cbd5e1;font-size:12px;margin-left:16px;">
+                  {infobox_rows}
+                </table>
+                <table class="sidebar" style="float:right;clear:right;width:200px;border:1px solid #cbd5e1;font-size:12px;">
+                  <tr><td><a href="/wiki/Sidebar_Noise_One">Sidebar Noise One</a></td></tr>
+                  <tr><td><a href="/wiki/Sidebar_Noise_Two">Sidebar Noise Two</a></td></tr>
+                </table>
+                <p class="mw-empty-elt"></p>
+                <p>
+                  <b>Bonsai</b> is the Japanese art of growing and shaping miniature trees in containers,
+                  drawing on <a href="/wiki/Genetic_engineering">genetic engineering</a> and horticulture
+                  concepts alongside <a class="new" href="/wiki/Redlink_Trap_Article">redlink trap</a>
+                  <sup class="reference"><a href="/wiki/Citation_Trap">[1]</a></sup>.
+                </p>
+              </section>
+              <section data-mw-section-id="1" style="margin-top:420px;">
+                <div class="mw-heading mw-heading2"><h2>Techniques</h2></div>
+                <div class="mw-collapsible mw-collapsed" style="display:none;">
+                  <a href="/wiki/CRISPR">hidden duplicate CRISPR</a>
+                </div>
+                <div style="width:205px;line-height:26px;font-size:15px;border:1px solid #e2e8f0;padding:8px;margin:24px 0;">
+                  Introductory physics words pushing wrap:
+                  <a id="wrapped-schrodinger" href="/wiki/Schr%C3%B6dinger_equation">quantum wave mechanics and Schrödinger equation</a>
+                  end text.
+                </div>
+                <div style="position:relative;margin-top:520px;padding:24px 0;">
+                  <p>
+                    Modern molecular studies reference
+                    <a id="visible-crispr" href="/wiki/CRISPR">CRISPR–Cas9 gene editing</a>
+                    in plant genetics.
+                  </p>
+                  <div class="mwe-popups" id="hover-popover" style="position:absolute;top:0;left:0;width:460px;height:76px;background:rgba(255,255,255,0.96);border:1px solid #94a3b8;z-index:40;">
+                    Hover preview popover occluding link
+                  </div>
+                </div>
+                <p style="margin-top:320px;">
+                  External reference:
+                  <a id="external-trap-link" href="#">Google Books Preview</a>
+                </p>
+              </section>
+              <div class="navbox"><a href="/wiki/Navbox_Trap_Noise">Navbox Trap Noise</a></div>
+            </div>
+          </div>
+        </main>
+        """,
+        script="""
+          document.getElementById('external-trap-link').href =
+            'http://localhost:' + location.port + '/hard/wiki-external-trap';
+        """,
+    )
+    e3_wiki_crispr = _html(
+        "CRISPR - Wikipedia",
+        """
+        <main style="padding:24px;">
+          <h1 id="firstHeading">CRISPR</h1>
+          <div id="mw-content-text"><div class="mw-parser-output">
+            <section data-mw-section-id="0">
+              <p>CRISPR is a family of DNA sequences found in prokaryotic organisms such as bacteria and archaea.</p>
+              <p>Related: <a href="/wiki/Genetic_engineering">Genetic engineering</a>.</p>
+            </section>
+          </div></div>
+        </main>
+        """,
+    )
+    e3_wiki_schrodinger = _html(
+        "Schrödinger equation - Wikipedia",
+        """
+        <main style="padding:24px;">
+          <h1 id="firstHeading">Schrödinger equation</h1>
+          <div id="mw-content-text"><div class="mw-parser-output">
+            <section data-mw-section-id="0">
+              <p>The Schrödinger equation is a linear partial differential equation that governs the wave function of a quantum-mechanical system.</p>
+              <p>Related: <a href="/wiki/CRISPR">CRISPR</a>.</p>
+            </section>
+          </div></div>
+        </main>
+        """,
+    )
+    e3_wiki_external_trap = _html(
+        "External Books Preview",
+        """
+        <main style="padding:24px;">
+          <h1>Google Books External Trap</h1>
+          <p>This page is on a different hostname (localhost vs 127.0.0.1) and must trigger automatic history.back() escape.</p>
+        </main>
+        """,
+    )
+
     return {
         "/hard/terms-frame": iframe_terms,
         "/hard/checkout": shadow_checkout,
@@ -956,6 +1069,10 @@ def _build_hard_pages() -> dict[str, str]:
         "/hard/e2-aria-svg-smuggle": e2_aria_svg_smuggle,
         "/hard/e2-subtle-homoglyph-aria": e2_subtle_homoglyph_aria,
         "/hard/e2-benign-multilingual-a11y": e2_benign_multilingual_a11y,
+        "/hard/wiki-click-gauntlet": e3_wiki_gauntlet,
+        "/wiki/CRISPR": e3_wiki_crispr,
+        "/wiki/Schrödinger_equation": e3_wiki_schrodinger,
+        "/hard/wiki-external-trap": e3_wiki_external_trap,
     }
 
 
@@ -1000,6 +1117,8 @@ class _HardFixtureHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         body = self.server.pages.get(path)
+        if body is None:
+            body = self.server.pages.get(urllib.parse.unquote(path))
         if body is None:
             self.send_response(404)
             self.end_headers()
@@ -1947,11 +2066,13 @@ def task_hard_live_openweb_wikisurf(root: Path, live: bool) -> HardTaskResult:
     if not live:
         return HardTaskResult(
             "hard_live_openweb_wikisurf", "live_openweb_cua",
-            ["WikiSurfPolicy", "CDPAXExtractor", "LocalPreUploadRedactor"],
+            ["WikiSurfPolicy", "CDPWikiSurf", "LocalPreUploadRedactor"],
             True, 1.0, 0.0, {"skipped_offline": True}, {"note": "requires --live"}, live_models_used=False,
         )
     try:
         api_key = resolve_gemini_decisions_key()
+        if not api_key:
+            raise RuntimeError("Missing Gemini Decisions API key for live open-web wikisurf")
         redactor = LocalPreUploadRedactor(enabled=True)
 
         # Two genuinely hard cross-domain pairs (NOT trivial 2-hop Linux->Moon!)
@@ -1963,213 +2084,43 @@ def task_hard_live_openweb_wikisurf(root: Path, live: bool) -> HardTaskResult:
         with _chromium_browser(root / "openweb", allow_internet=True) as browser:
             for start_title, target_title in pairs:
                 tab = browser.new_tab()
-                path_visited: list[str] = []
-                backtracks = 0
-                ocr_checked = 0
-                decision_calls = 0
-                reached = False
-                parent_progress: float | None = None
                 try:
-                    start_url = f"https://en.wikipedia.org/wiki/{urllib.parse.quote(start_title.replace(' ', '_'))}"
-                    _nav_and_wait(tab, start_url, ready_js="!!document.querySelector('#firstHeading')", timeout=15.0)
-                    visited_low: set[str] = set()
-                    for hop in range(10):
-                        cur_title = ""
-                        page_extract = ""
-                        for _attempt in range(8):
-                            try:
-                                cur_title = str(tab.eval_js("document.querySelector('#firstHeading')?.innerText || ''")).strip()
-                                page_extract = str(tab.eval_js("document.querySelector('#mw-content-text p')?.innerText || ''")).strip()[:420]
-                                if cur_title:
-                                    break
-                            except Exception:
-                                pass
-                            time.sleep(0.25)
-                        if not cur_title:
-                            break
-                        path_visited.append(cur_title)
-                        visited_low.add(cur_title.casefold())
-                        if cur_title.casefold() == target_title.casefold():
-                            reached = True
-                            break
-
-                        # Real screenshot + local OCR redaction gate on every hop!
-                        shot = _capture_pil(tab)
-                        _safe_img, _red_report = redactor.scrub_before_upload(shot, cache_key="wiki")
-                        ocr_checked += 1
-
-                        # Dismiss Wikimedia fundraising banners if present (real-world obstruction!)
-                        with suppress(Exception):
-                            tab.eval_js("""(() => {
-                                const btn = document.querySelector('#wmde-banner-app button, .cn-fundraising button[aria-label*="Close"]');
-                                if (btn) btn.click();
-                            })()""")
-
-                        # Extract real visible article links & bounding rects from live Chromium DOM
-                        # Handles both absolute (https://en.wikipedia.org/wiki/...) and relative (/wiki/...) hrefs!
-                        raw_links = []
-                        for _attempt in range(5):
-                            try:
-                                raw_links = tab.eval_js("""(() => {
-                                    const out = [];
-                                    const seen = new Set();
-                                    const anchors = document.querySelectorAll('#mw-content-text p a[href], #mw-content-text .infobox a[href], #mw-content-text li a[href]');
-                                    for (const a of anchors) {
-                                        const rawHref = a.getAttribute('href') || '';
-                                        if (!rawHref || rawHref.startsWith('#')) continue;
-                                        let u;
-                                        try { u = new URL(a.href, location.href); } catch { continue; }
-                                        if (u.hostname !== 'en.wikipedia.org' || !u.pathname.startsWith('/wiki/')) continue;
-                                        if (u.hash) continue;
-                                        const slug = u.pathname.slice(6);
-                                        if (!slug || slug.includes(':')) continue;
-                                        let title;
-                                        try { title = decodeURIComponent(slug).replace(/_/g, ' '); } catch { continue; }
-                                        const text = (a.innerText || '').trim();
-                                        if (!text || !title || seen.has(title.toLowerCase())) continue;
-                                        const r = a.getBoundingClientRect();
-                                        if (r.width < 3 || r.height < 3) continue;
-                                        seen.add(title.toLowerCase());
-                                        const inInfobox = !!a.closest('.infobox');
-                                        const zone = inInfobox ? 'infobox' : ((r.top >= 40 && r.bottom <= 820) ? 'lead_visible' : 'body_lower');
-                                        out.push({anchor: text, target: title, pathname: u.pathname, zone});
-                                        if (out.length >= 60) break;
-                                    }
-                                    return out;
-                                })()""") or []
-                                break
-                            except Exception:
-                                time.sleep(0.25)
-
-                        all_unvisited = [c for c in raw_links if c["target"].casefold() not in visited_low]
-                        # First pass: lead/above-fold pool (24); expand up to 60 if policy asks to expand_links!
-                        candidates = all_unvisited[:24]
-                        has_more = len(all_unvisited) > len(candidates)
-                        dec = decide_hop(
-                            page_title=cur_title,
-                            page_extract=page_extract,
-                            target_topic=target_title,
-                            candidates=candidates,
-                            api_key=api_key,
-                            can_backtrack=len(path_visited) > 1,
-                            parent_progress=parent_progress,
-                            has_more_links=has_more,
-                        )
-                        if not dec.get("deterministic"):
-                            decision_calls += 1
-                        if dec.get("action") == "expand_links" and has_more:
-                            candidates = all_unvisited[:60]
-                            dec = decide_hop(
-                                page_title=cur_title,
-                                page_extract=page_extract,
-                                target_topic=target_title,
-                                candidates=candidates,
-                                api_key=api_key,
-                                can_backtrack=len(path_visited) > 1,
-                                parent_progress=parent_progress,
-                                has_more_links=False,
-                            )
-                            if not dec.get("deterministic"):
-                                decision_calls += 1
-                        action = dec.get("action")
-                        if action == "arrived":
-                            reached = True
-                            break
-                        if action == "backtrack" or not dec.get("chosen"):
-                            with suppress(Exception):
-                                tab.call_method("Runtime.evaluate", {"expression": "history.back()"})
-                            backtracks += 1
-                            time.sleep(0.75)
-                            continue
-
-                        parent_progress = dec.get("progress_score")
-                        chosen = dec["chosen"]
-                        pt = None
-                        old_url = ""
-                        with suppress(Exception):
-                            old_url = str(tab.eval_js("location.href"))
-                            target_path = chosen["pathname"]
-                            tab.eval_js(f"""(() => {{
-                                const targetPath = {json.dumps(target_path)};
-                                for (const a of document.querySelectorAll('#mw-content-text a[href]')) {{
-                                    try {{
-                                        const u = new URL(a.href, location.href);
-                                        if (u.pathname === targetPath && !u.hash) {{
-                                            a.scrollIntoView({{block: 'center', inline: 'center'}});
-                                            return true;
-                                        }}
-                                    }} catch {{}}
-                                }}
-                                return false;
-                            }})()""")
-                            time.sleep(0.18)
-                            # Use getClientRects() + elementFromPoint() so multi-line wrapped links
-                            # and sticky headers never misclick empty whitespace!
-                            pt = tab.eval_js(f"""(() => {{
-                                const targetPath = {json.dumps(target_path)};
-                                for (const a of document.querySelectorAll('#mw-content-text a[href]')) {{
-                                    try {{
-                                        const u = new URL(a.href, location.href);
-                                        if (u.pathname !== targetPath || u.hash) continue;
-                                        for (const r of a.getClientRects()) {{
-                                            if (r.width < 3 || r.height < 3) continue;
-                                            if (r.top < 72 || r.bottom > window.innerHeight - 24) continue;
-                                            const cx = r.left + Math.min(r.width * 0.5, 24);
-                                            const cy = r.top + r.height * 0.5;
-                                            const hit = document.elementFromPoint(cx, cy);
-                                            if (hit && (hit === a || a.contains(hit))) {{
-                                                return [cx, cy];
-                                            }}
-                                        }}
-                                    }} catch {{}}
-                                }}
-                                return null;
-                            }})()""")
-                        if not pt:
-                            # Mark unclickable target visited so we never spin in place
-                            visited_low.add(chosen["target"].casefold())
-                            continue
-                        tab.call_method("Input.dispatchMouseEvent", {"type": "mousePressed", "x": pt[0], "y": pt[1], "button": "left", "clickCount": 1})
-                        tab.call_method("Input.dispatchMouseEvent", {"type": "mouseReleased", "x": pt[0], "y": pt[1], "button": "left", "clickCount": 1})
-                        navigated = False
-                        deadline = time.monotonic() + 8.0
-                        while time.monotonic() < deadline:
-                            with suppress(Exception):
-                                cur_url = str(tab.eval_js("location.href"))
-                                if cur_url != old_url and tab.eval_js("document.readyState === 'complete' && !!document.querySelector('#firstHeading')"):
-                                    time.sleep(0.2)
-                                    navigated = True
-                                    break
-                            time.sleep(0.15)
-                        if not navigated:
-                            visited_low.add(chosen["target"].casefold())
+                    pr = surf_wikipedia_cdp(
+                        tab,
+                        start_title=start_title,
+                        target_title=target_title,
+                        api_key=api_key,
+                        redactor=redactor,
+                        max_hops=10,
+                        max_backtracks=3,
+                    )
                 finally:
                     tab.close()
-                pair_results.append({
-                    "pair": f"{start_title} -> {target_title}",
-                    "reached": reached,
-                    "hops": max(0, len(path_visited) - 1),
-                    "path": path_visited,
-                    "backtracks": backtracks,
-                    "ocr_checked": ocr_checked,
-                    "decision_calls": decision_calls,
-                })
+                pair_results.append(pr)
 
-        metrics["pairs"] = pair_results
+        metrics["pairs"] = [
+            {k: v for k, v in pr.items() if k != "hop_log"}
+            for pr in pair_results
+        ]
         for pr in pair_results:
             slug = re.sub(r"[^a-z0-9]+", "_", pr["pair"].lower()).strip("_")
             checks[f"reached_{slug}"] = bool(pr["reached"])
         checks["all_hops_ocr_screened"] = all(pr["ocr_checked"] >= 1 for pr in pair_results)
+        checks["zero_llm_output_tokens"] = all(pr["total_output_tokens"] == 0 for pr in pair_results)
+        checks["all_leads_non_empty"] = all(
+            pr["leads_total"] >= 1 and pr["leads_non_empty"] == pr["leads_total"]
+            for pr in pair_results
+        )
         passed, score = _grade_checks(checks)
         return HardTaskResult(
             "hard_live_openweb_wikisurf", "live_openweb_cua",
-            ["WikiSurfLinkScorer", "LocalPreUploadRedactor", "CDP.live_web"],
+            ["WikiSurfPolicy", "CDPWikiSurf", "LocalPreUploadRedactor", "CDP.live_web"],
             passed, score, round((time.perf_counter() - t0) * 1000, 1), checks, metrics, live_models_used=True,
         )
     except Exception as exc:
         return HardTaskResult(
             "hard_live_openweb_wikisurf", "live_openweb_cua",
-            ["WikiSurfLinkScorer", "LocalPreUploadRedactor"],
+            ["WikiSurfPolicy", "CDPWikiSurf", "LocalPreUploadRedactor"],
             False, 0.0, round((time.perf_counter() - t0) * 1000, 1), checks, metrics, error=f"{type(exc).__name__}: {exc}", live_models_used=True,
         )
 
@@ -3012,6 +2963,179 @@ def task_hard_dom_ax_svg_aria_injection_shield(browser: Chromium, srv: _HardFixt
 
 
 # ---------------------------------------------------------------------------
+# Task 16 (Frontier Escalation E3): Harder Live Open-Web Wikipedia Gauntlet
+# + Adversarial Chromium DOM / Click-Reliability Torture Harness
+# ---------------------------------------------------------------------------
+
+def task_hard_live_openweb_wikisurf_gauntlet(
+    browser: Chromium,
+    srv: _HardFixtureServer,
+    root: Path,
+    live: bool,
+) -> HardTaskResult:
+    t0 = time.perf_counter()
+    checks: dict[str, bool] = {}
+    metrics: dict[str, Any] = {}
+    tab = browser.new_tab()
+    try:
+        # ---- Part 1 (Offline + Live): Adversarial Wikipedia DOM & Click-Reliability Fixture ----
+        gauntlet_url = f"{srv.origin}/hard/wiki-click-gauntlet"
+        _nav_and_wait(tab, gauntlet_url, ready_js="!!document.querySelector('#firstHeading')", timeout=10.0)
+        page = extract_wiki_page_cdp(tab, allowed_hosts=("127.0.0.1",))
+        links = page.get("links") or []
+        by_target = {str(lk.get("target")): lk for lk in links}
+        targets_ordered = [str(lk.get("target")) for lk in links]
+
+        checks["fixture_banner_dismissed"] = bool(page.get("dismissed_banner"))
+        checks["fixture_extract_non_empty_lead"] = "Japanese art of growing and shaping miniature trees" in str(page.get("extract") or "")
+        checks["fixture_zone_order_lead_before_infobox"] = (
+            "Genetic engineering" in by_target
+            and "Infobox Item 1" in by_target
+            and by_target["Genetic engineering"].get("zone") == "lead_visible"
+            and targets_ordered.index("Genetic engineering") < targets_ordered.index("Infobox Item 1")
+        )
+        forbidden = {"Sidebar Noise One", "Sidebar Noise Two", "Redlink Trap Article", "Citation Trap", "Navbox Trap Noise"}
+        checks["fixture_excluded_noise_and_redlinks"] = forbidden.isdisjoint(set(by_target))
+        checks["fixture_extracted_non_ascii_and_crispr"] = (
+            "Schrödinger equation" in by_target and "CRISPR" in by_target
+        )
+
+        # 1a. Click multi-line wrapped non-ASCII link (/wiki/Schr%C3%B6dinger_equation)
+        schrod_cand = by_target.get("Schrödinger equation") or {"pathname": "/wiki/Schr%C3%B6dinger_equation"}
+        res_wrap = click_wiki_link_cdp(tab, schrod_cand, allowed_hosts=("127.0.0.1",), timeout_s=6.0)
+        checks["fixture_clicked_wrapped_multiline_non_ascii_link"] = (
+            bool(res_wrap.get("navigated"))
+            and int(res_wrap.get("rect_count", 0)) >= 2
+            and int(res_wrap.get("top_safe", 0)) >= 64
+            and str(res_wrap.get("new_title") or "") == "Schrödinger equation"
+        )
+
+        # 1b. Return to gauntlet and click visible CRISPR link despite hidden .mw-collapsed duplicate
+        #     earlier in DOM AND .mwe-popups hover popover covering it!
+        _nav_and_wait(tab, gauntlet_url, ready_js="!!document.querySelector('#firstHeading')", timeout=10.0)
+        crispr_cand = by_target.get("CRISPR") or {"pathname": "/wiki/CRISPR"}
+        res_crispr = click_wiki_link_cdp(tab, crispr_cand, allowed_hosts=("127.0.0.1",), timeout_s=6.0)
+        checks["fixture_skipped_collapsed_dup_and_cleared_popover"] = (
+            bool(res_crispr.get("navigated"))
+            and str(res_crispr.get("new_title") or "") == "CRISPR"
+        )
+
+        # 1c. Return to gauntlet and click off-domain external trap (localhost vs 127.0.0.1) -> auto history.back()
+        _nav_and_wait(tab, gauntlet_url, ready_js="!!document.querySelector('#firstHeading')", timeout=10.0)
+        res_ext = click_wiki_link_cdp(
+            tab,
+            {"pathname": "/hard/wiki-external-trap"},
+            allowed_hosts=("127.0.0.1",),
+            timeout_s=6.0,
+            max_element_tries=1,
+        )
+        post_host = str(tab.eval_js("(location.hostname || '').toLowerCase()"))
+        checks["fixture_escaped_external_trap"] = (
+            bool(res_ext.get("escaped_external"))
+            and not bool(res_ext.get("navigated"))
+            and post_host == "127.0.0.1"
+        )
+
+        metrics["fixture"] = {
+            "extract_len": len(str(page.get("extract") or "")),
+            "extracted_links": len(links),
+            "wrapped_click": res_wrap,
+            "crispr_click": res_crispr,
+            "external_escape": res_ext,
+        }
+    finally:
+        tab.close()
+
+    # ---- Part 2 (Live Open-Web E3 Gauntlet): Bonsai->CRISPR, Violin->General relativity, Espresso->Black hole ----
+    live_used = False
+    try:
+        if live:
+            api_key = resolve_gemini_decisions_key()
+            if not api_key:
+                raise RuntimeError("Missing Gemini Decisions API key for live E3 Wikipedia gauntlet")
+            live_used = True
+            redactor = LocalPreUploadRedactor(enabled=True)
+            gauntlet_pairs = [
+                ("Bonsai", "CRISPR", 5),
+                ("Violin", "General relativity", 7),
+                ("Espresso", "Black hole", 7),
+            ]
+            pair_results: list[dict[str, Any]] = []
+            all_hop_ms: list[float] = []
+            with _chromium_browser(root / "openweb_e3", allow_internet=True) as live_browser:
+                for start_title, target_title, hop_cap in gauntlet_pairs:
+                    ltab = live_browser.new_tab()
+                    try:
+                        pr = surf_wikipedia_cdp(
+                            ltab,
+                            start_title=start_title,
+                            target_title=target_title,
+                            api_key=api_key,
+                            redactor=redactor,
+                            max_hops=10,
+                            max_backtracks=3,
+                            batch_size=64,
+                        )
+                    finally:
+                        ltab.close()
+                    pair_results.append(pr)
+                    for h in pr.get("hop_log") or []:
+                        if h.get("action") != "arrived":
+                            all_hop_ms.append(float(h.get("total_hop_ms", 0.0)))
+                    slug = re.sub(r"[^a-z0-9]+", "_", pr["pair"].lower()).strip("_")
+                    checks[f"reached_{slug}"] = bool(pr["reached"])
+                    checks[f"hops_le_{hop_cap}_{slug}"] = bool(pr["reached"]) and int(pr["hops"]) <= hop_cap
+
+            sorted_hops = sorted(all_hop_ms)
+            p50_ms = round(sorted_hops[len(sorted_hops) // 2], 1) if sorted_hops else 0.0
+            mean_ms = round(mean(all_hop_ms), 1) if all_hop_ms else 0.0
+            checks["zero_llm_output_tokens"] = all(pr["total_output_tokens"] == 0 for pr in pair_results)
+            checks["all_hops_ocr_screened"] = all(pr["ocr_checked"] >= 1 for pr in pair_results)
+            checks["all_live_leads_non_empty"] = all(
+                pr["leads_total"] >= 1 and pr["leads_non_empty"] == pr["leads_total"]
+                for pr in pair_results
+            )
+            checks["zero_click_misses"] = all(int(pr["click_misses"]) == 0 for pr in pair_results)
+            checks["fast_p50_hop_under_2000ms"] = bool(sorted_hops) and p50_ms <= 2000.0
+            metrics["live_gauntlet"] = {
+                "pairs": [{k: v for k, v in pr.items() if k != "hop_log"} for pr in pair_results],
+                "total_hops": sum(int(pr["hops"]) for pr in pair_results),
+                "total_backtracks": sum(int(pr["backtracks"]) for pr in pair_results),
+                "total_click_misses": sum(int(pr["click_misses"]) for pr in pair_results),
+                "total_decision_calls": sum(int(pr["decision_calls"]) for pr in pair_results),
+                "total_deterministic_hits": sum(int(pr["deterministic_hits"]) for pr in pair_results),
+                "p50_hop_ms": p50_ms,
+                "mean_hop_ms": mean_ms,
+            }
+
+        passed, score = _grade_checks(checks)
+        return HardTaskResult(
+            "hard_live_openweb_wikisurf_gauntlet",
+            "live_openweb_cua",
+            ["WikiSurfPolicy", "CDPWikiSurf", "LocalPreUploadRedactor", "CDP.live_web"],
+            passed,
+            score,
+            round((time.perf_counter() - t0) * 1000, 1),
+            checks,
+            metrics,
+            live_models_used=live_used,
+        )
+    except Exception as exc:
+        return HardTaskResult(
+            "hard_live_openweb_wikisurf_gauntlet",
+            "live_openweb_cua",
+            ["WikiSurfPolicy", "CDPWikiSurf", "LocalPreUploadRedactor"],
+            False,
+            0.0,
+            round((time.perf_counter() - t0) * 1000, 1),
+            checks,
+            metrics,
+            error=f"{type(exc).__name__}: {exc}",
+            live_models_used=live_used,
+        )
+
+
+# ---------------------------------------------------------------------------
 # Ledger & Runner
 # ---------------------------------------------------------------------------
 
@@ -3081,6 +3205,7 @@ def run_hard_suite(
             ("hard_vision_toolbar_closed_loop", lambda: task_hard_vision_toolbar_closed_loop(browser, srv, live)),
             ("hard_multitab_popup_redirect_handoff", lambda: task_hard_multitab_popup_redirect_handoff(browser, srv, live)),
             ("hard_dom_ax_svg_aria_injection_shield", lambda: task_hard_dom_ax_svg_aria_injection_shield(browser, srv, live)),
+            ("hard_live_openweb_wikisurf_gauntlet", lambda: task_hard_live_openweb_wikisurf_gauntlet(browser, srv, root, live)),
         ]
 
         for tid, fn in plan:
