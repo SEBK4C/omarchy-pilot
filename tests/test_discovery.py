@@ -3,16 +3,35 @@ Discovery is allowed to log into machines, so its tests are about restraint:
 which machines get contacted, and which never do. Tailscale, SSH config and the probe
 are all faked; `contacted` records every login the code would have made.
 """
+import atexit
 import json
 import os
 import pathlib
+import shutil
 import tempfile
+import pytest
 
 _TMP = tempfile.mkdtemp(prefix="pilot-discovery-test-")
-os.environ.update({"HOME": _TMP, "XDG_STATE_HOME": f"{_TMP}/state", "XDG_CACHE_HOME": f"{_TMP}/cache"})
-os.environ.pop("OMARCHY_PILOT_AUTO_PROBE", None)
+atexit.register(shutil.rmtree, _TMP, True)
 
 from omarchy_pilot import discovery, hosts  # noqa: E402
+
+@pytest.fixture(autouse=True)
+def _isolate_discovery_env(monkeypatch):
+    monkeypatch.setenv("HOME", _TMP)
+    monkeypatch.setenv("XDG_STATE_HOME", f"{_TMP}/state")
+    monkeypatch.setenv("XDG_CACHE_HOME", f"{_TMP}/cache")
+    monkeypatch.delenv("OMARCHY_PILOT_AUTO_PROBE", raising=False)
+    monkeypatch.setattr(hosts, "HOSTS_CONFIG_PATH", pathlib.Path(_TMP, ".config", "omarchy-pilot", "hosts.json"))
+    monkeypatch.setattr(discovery, "HOSTS_CONFIG_PATH", pathlib.Path(_TMP, ".config", "omarchy-pilot", "hosts.json"))
+    monkeypatch.setattr(hosts, "ENROLLED_PATH", pathlib.Path(_TMP, "state", "omarchy-pilot", "enrolled.json"))
+    monkeypatch.setattr(discovery, "ENROLLED_PATH", pathlib.Path(_TMP, "state", "omarchy-pilot", "enrolled.json"))
+    monkeypatch.setattr(discovery, "CACHE_PATH", pathlib.Path(_TMP, "cache", "omarchy-pilot", "probe-cache.json"))
+    monkeypatch.setattr(discovery, "tailnet", discovery.tailnet)
+    monkeypatch.setattr(discovery, "probe", discovery.probe)
+    monkeypatch.setattr(hosts, "_local_hostname", hosts._local_hostname)
+    monkeypatch.setattr(discovery, "_local_hostname", discovery._local_hostname)
+    yield
 
 SUFFIX = "example-net.ts.net"
 LOCAL = "c2-box"
@@ -72,6 +91,10 @@ answers: dict[str, dict] = {}
 def setup():
     contacted.clear()
     answers.clear()
+    # Always isolate paths into _TMP even if omarchy_pilot.hosts was imported earlier in the pytest process!
+    hosts.HOSTS_CONFIG_PATH = discovery.HOSTS_CONFIG_PATH = pathlib.Path(_TMP, ".config", "omarchy-pilot", "hosts.json")
+    hosts.ENROLLED_PATH = discovery.ENROLLED_PATH = pathlib.Path(_TMP, "state", "omarchy-pilot", "enrolled.json")
+    discovery.CACHE_PATH = pathlib.Path(_TMP, "cache", "omarchy-pilot", "probe-cache.json")
     for p in (hosts.ENROLLED_PATH, discovery.CACHE_PATH):
         if p.exists():
             p.unlink()

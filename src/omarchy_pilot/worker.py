@@ -25,6 +25,7 @@ import json
 import os
 import pwd
 import re
+import select
 import shutil
 import signal
 import socket
@@ -59,7 +60,7 @@ ABS_Y = 0x01
 BUS_VIRTUAL = 0x06
 
 
-NODE_VERSION = "0.4.0"
+NODE_VERSION = "0.5.0"
 
 
 class PausedError(RuntimeError):
@@ -68,6 +69,10 @@ class PausedError(RuntimeError):
 
 class ContendedError(RuntimeError):
     """The cursor was not where we put it right before the click (a human is moving the mouse)."""
+
+
+class LockedError(RuntimeError):
+    """The Wayland session lock screen is active; never type or click into a lock screen."""
 
 
 def _socket_alive(path: str) -> bool:
@@ -232,6 +237,165 @@ def hypr_dispatch(henv: dict, lua: str, legacy: str) -> bool:
 
 def focus_window(henv: dict, address: str) -> bool:
     return hypr_dispatch(henv, f'hl.dsp.focus({{ window = "address:{address}" }})', f"focuswindow address:{address}")
+
+
+def is_session_locked(henv: dict) -> bool:
+    """True if Hyprland reports an active Wayland session lock (`LOCK` in solitaryBlockedBy)."""
+    try:
+        monitors = hypr(henv, "monitors", as_json=True)
+    except Exception:
+        return False
+    if not isinstance(monitors, list):
+        return False
+    for m in monitors:
+        if not isinstance(m, dict):
+            continue
+        blocked = m.get("solitaryBlockedBy") or []
+        if any(str(b).upper() == "LOCK" for b in blocked):
+            return True
+    return False
+
+
+def require_not_locked(henv: dict):
+    if is_session_locked(henv):
+        raise LockedError(
+            "This desktop is currently locked (Wayland session lock is active). "
+            "No input was sent. Unlock the desktop on the machine (or via Selkies) and retry."
+        )
+
+
+def ensure_dpms_on(henv: dict) -> bool:
+    """Wake headless/idle monitors if DPMS turned off so grim does not capture an all-black frame."""
+    try:
+        monitors = hypr(henv, "monitors", as_json=True)
+    except Exception:
+        return False
+    if not monitors:
+        return False
+    m = next((x for x in monitors if x.get("focused")), monitors[0])
+    if m.get("dpmsStatus") is False:
+        ok = hypr_dispatch(henv, "hl.dsp.dpms({ state = true })", "dpms on")
+        if ok:
+            time.sleep(0.08)
+        return ok
+    return False
+
+
+def match_window_title(clients: list[dict], window_scope: str | None) -> str:
+    """Return the title of the first Hyprland client matching `window_scope` (class or title substring)."""
+    needle = (window_scope or "").strip().lower()
+    for c in clients:
+        if not needle or needle in f"{c.get('class', '')} {c.get('title', '')}".lower():
+            return str(c.get("title") or "")
+    return ""
+
+
+def wait_for_title_change(
+    henv: dict,
+    *,
+    window_scope: str | None = None,
+    prev_title: str = "",
+    timeout_s: float = 4.0,
+    poll_ms: float = 20.0,
+    settle_ms: float = 0.0,
+    ignore_substrings: list[str] | None = None,
+    require_substrings: list[str] | None = None,
+) -> dict:
+    """
+    Wait for a matching Hyprland window's title to change from `prev_title`.
+    Prefers event-driven `.socket2.sock` (`windowtitle`/`windowtitlev2`, <1 ms wake)
+    and falls back cleanly to local `.socket.sock` polling if socket2 is unavailable.
+    """
+    t0 = time.perf_counter()
+    deadline = t0 + max(0.05, float(timeout_s))
+    poll_s = max(0.005, float(poll_ms) / 1000.0)
+    prev_norm = prev_title.strip().lower()
+    ignores = [s.lower() for s in (ignore_substrings or []) if s]
+    requires = [s.lower() for s in (require_substrings or []) if s]
+    last_title = ""
+    polls = 0
+
+    def _check_now() -> tuple[bool, str]:
+        nonlocal polls, last_title
+        polls += 1
+        clients = hypr(henv, "clients", as_json=True)
+        cur = match_window_title(clients, window_scope)
+        last_title = cur
+        cur_norm = cur.strip().lower()
+        ignored = any(sub in cur_norm for sub in ignores) if cur_norm else True
+        has_req = all(sub in cur_norm for sub in requires) if requires else True
+        if cur_norm and not ignored and has_req and cur_norm != prev_norm:
+            return True, cur
+        return False, cur
+
+    ok, cur = _check_now()
+    if ok:
+        if settle_ms > 0:
+            time.sleep(min(2.0, float(settle_ms) / 1000.0))
+        return {"ok": True, "changed": True, "title": cur, "polls": polls, "mode": "immediate", "ms": round((time.perf_counter() - t0) * 1000.0, 1)}
+
+    # Try event-driven Hyprland .socket2.sock (<1ms latency on windowtitlev2>>)
+    sock2 = None
+    sock2_path = os.path.join(
+        henv.get("XDG_RUNTIME_DIR", ""), "hypr", henv.get("HYPRLAND_INSTANCE_SIGNATURE", ""), ".socket2.sock"
+    )
+    if henv.get("HYPRLAND_INSTANCE_SIGNATURE") and os.path.exists(sock2_path):
+        try:
+            sock2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            sock2.setblocking(False)
+            sock2.connect(sock2_path)
+        except OSError:
+            if sock2 is not None:
+                with contextlib.suppress(OSError):
+                    sock2.close()
+                sock2 = None
+
+    try:
+        buf = ""
+        while True:
+            rem = deadline - time.perf_counter()
+            if rem <= 0:
+                return {"ok": True, "changed": False, "title": last_title, "polls": polls, "mode": "socket2" if sock2 else "poll", "ms": round((time.perf_counter() - t0) * 1000.0, 1)}
+            if sock2 is not None:
+                rlist, _, _ = select.select([sock2], [], [], min(rem, 0.10))
+                if rlist:
+                    try:
+                        chunk = sock2.recv(8192).decode("utf-8", "replace")
+                    except OSError:
+                        chunk = ""
+                    if not chunk:
+                        sock2.close()
+                        sock2 = None
+                        continue
+                    buf += chunk
+                    saw_title_ev = False
+                    while "\n" in buf:
+                        line, buf = buf.split("\n", 1)
+                        if line.startswith(("windowtitle>>", "windowtitlev2>>", "activewindow>>")):
+                            saw_title_ev = True
+                    if saw_title_ev:
+                        ok, cur = _check_now()
+                        if ok:
+                            if settle_ms > 0:
+                                time.sleep(min(2.0, float(settle_ms) / 1000.0))
+                            return {"ok": True, "changed": True, "title": cur, "polls": polls, "mode": "socket2", "ms": round((time.perf_counter() - t0) * 1000.0, 1)}
+                else:
+                    ok, cur = _check_now()
+                    if ok:
+                        if settle_ms > 0:
+                            time.sleep(min(2.0, float(settle_ms) / 1000.0))
+                        return {"ok": True, "changed": True, "title": cur, "polls": polls, "mode": "socket2", "ms": round((time.perf_counter() - t0) * 1000.0, 1)}
+            else:
+                time.sleep(min(poll_s, rem))
+                ok, cur = _check_now()
+                if ok:
+                    if settle_ms > 0:
+                        time.sleep(min(2.0, float(settle_ms) / 1000.0))
+                    return {"ok": True, "changed": True, "title": cur, "polls": polls, "mode": "poll", "ms": round((time.perf_counter() - t0) * 1000.0, 1)}
+    finally:
+        if sock2 is not None:
+            with contextlib.suppress(OSError):
+                sock2.close()
 
 
 def cursor_logical(henv: dict) -> tuple[int, int]:
@@ -442,9 +606,9 @@ def node_report(henv: dict, mon: dict, pointer, pointer_err) -> dict:
     home = henv["home"]
     packaged = "/usr/share/omarchy-pilot/hud/shell.qml"
     user_qml = os.path.join(home, ".config", "omarchy-pilot-hud", "shell.qml")
-    hud_install = "package" if os.path.isfile(packaged) else ("user" if os.path.isfile(user_qml) else None)
+    hud_install = "user" if os.path.isfile(user_qml) else ("package" if os.path.isfile(packaged) else None)
     hud_version = None
-    for vp in ("/usr/share/omarchy-pilot/VERSION", os.path.join(home, ".config", "omarchy-pilot-hud", "VERSION")):
+    for vp in (os.path.join(home, ".config", "omarchy-pilot-hud", "VERSION"), "/usr/share/omarchy-pilot/VERSION"):
         try:
             hud_version = open(vp, "r", encoding="utf-8").read().strip() or None
             break
@@ -624,13 +788,13 @@ class WaylandVirtualPointer:
             self._send(5, 2, struct.pack("<III", self._t_ms(), btn, 1))
             self._send(5, 4)
             self._roundtrip()
-            time.sleep(0.025)
+            time.sleep(0.012)
             # button(time, button, state=0 released) + frame()
             self._send(5, 2, struct.pack("<III", self._t_ms(), btn, 0))
             self._send(5, 4)
             self._roundtrip()
             if double and i == 0:
-                time.sleep(0.055)
+                time.sleep(0.05)
 
     def click(self, x: int, y: int, button: str = "left", double: bool = False):
         self.move(x, y)
@@ -772,6 +936,7 @@ def perform_actions(henv: dict, mon: dict, pointer, pointer_err, req: dict) -> d
     out: dict = {"ok": True, "done": 0}
     with pointer_lock(henv):
         require_not_paused(henv)
+        require_not_locked(henv)
         saved_cursor = cursor_logical(henv)
         saved_focus = active_address(henv)
         try:
@@ -784,11 +949,11 @@ def perform_actions(henv: dict, mon: dict, pointer, pointer_err, req: dict) -> d
                 if do in ("click", "move", "scroll"):
                     x, y = int(round(st["x"])), int(round(st["y"]))
                     pointer.move(x, y)
-                    time.sleep(0.025)
+                    time.sleep(0.010)
                     if do == "click":
                         if not _on_target(henv, mon, x, y):
                             pointer.move(x, y)
-                            time.sleep(0.03)
+                            time.sleep(0.025)
                             if not _on_target(henv, mon, x, y):
                                 raise ContendedError(
                                     "Cursor is not on the target (someone is moving the mouse); click not sent."
@@ -804,7 +969,16 @@ def perform_actions(henv: dict, mon: dict, pointer, pointer_err, req: dict) -> d
                             raise ContendedError(
                                 "Keyboard focus is not on the scoped window (another window took it); keys not sent."
                             )
-                    args = ["wtype", "--", str(st["text"])] if do == "type" else ["wtype", "-k", str(st["key"])]
+                    if do == "type":
+                        args = ["wtype", "--", str(st["text"])]
+                    else:
+                        mods = [str(m) for m in (st.get("mods") or []) if m]
+                        args = ["wtype"]
+                        for m in mods:
+                            args += ["-M", m]
+                        args += ["-k", str(st["key"])]
+                        for m in reversed(mods):
+                            args += ["-m", m]
                     run_as_user(henv, args)
                     if expect_focus and active_address(henv) != expect_focus:
                         out["focus_lost_while_typing"] = True   # keys may have gone elsewhere: say so
@@ -854,6 +1028,7 @@ def main():
     vlog_cfg = discover_vlog_config(henv)
     pointer, pointer_err = create_pointer(henv, mon)
     agent: dict | None = None
+    last_agent_publish_ms = 0
 
     try:
         hello = {"ready": True, "victorialogs_enabled": vlog_cfg is not None}
@@ -880,6 +1055,7 @@ def main():
                         "monitor": mon,
                         "cursorpos": f"{cx}, {cy}",
                         "paused": bool(read_control(henv).get("paused")),
+                        "locked": is_session_locked(henv),
                         "active": active_address(henv),
                         "clients": [
                             {
@@ -920,7 +1096,16 @@ def main():
 
                 elif op == "screenshot":
                     require_not_paused(henv)
-                    args = ["grim", "-t", "png"]
+                    ensure_dpms_on(henv)
+                    fmt = str(req.get("format", "png")).strip().lower()
+                    if fmt == "jpg":
+                        fmt = "jpeg"
+                    if fmt not in ("png", "jpeg"):
+                        raise RuntimeError(f"Unsupported screenshot format: {fmt}")
+                    args = ["grim", "-t", fmt]
+                    if fmt == "jpeg":
+                        quality = max(10, min(100, int(req.get("quality", 85))))
+                        args += ["-q", str(quality)]
                     region = req.get("region")  # optional [x, y, w, h] in logical coords
                     hud_collapsed = collapse_hud_drawer(henv, region if region and len(region) == 4 else None)
                     if region and len(region) == 4:
@@ -930,14 +1115,93 @@ def main():
                     if scale != 1.0:
                         args += ["-s", str(scale)]
                     args += ["-"]
-                    png_bytes = run_as_user(henv, args)
+                    img_bytes = run_as_user(henv, args)
+                    b64 = base64.b64encode(img_bytes).decode("ascii")
                     resp = {
                         "ok": True,
-                        "png_b64": base64.b64encode(png_bytes).decode("ascii"),
-                        "bytes": len(png_bytes),
+                        "format": fmt,
+                        "img_b64": b64,
+                        "png_b64": b64,
+                        "bytes": len(img_bytes),
                         "hud_collapsed": hud_collapsed,
                         "ms": round((time.perf_counter() - t0) * 1000, 1),
                     }
+
+                elif op == "capture_scoped":
+                    require_not_paused(henv)
+                    require_not_locked(henv)
+                    ensure_dpms_on(henv)
+                    clients_raw = hypr(henv, "clients", as_json=True)
+                    clients_out = [
+                        {
+                            "address": c.get("address"),
+                            "pid": c.get("pid"),
+                            "class": c.get("class"),
+                            "title": c.get("title"),
+                            "at": c.get("at"),
+                            "size": c.get("size"),
+                            "workspace": c.get("workspace", {}).get("id"),
+                        }
+                        for c in clients_raw
+                    ]
+                    scope = (req.get("window_scope") or "").strip().lower()
+                    mon_scale = float(mon.get("scale", 1.0)) or 1.0
+                    region = None
+                    phys_offset = [0, 0]
+                    phys_size = [int(mon["width"]), int(mon["height"])]
+                    if scope:
+                        for c in clients_out:
+                            if scope in f"{c.get('class', '')} {c.get('title', '')}".lower():
+                                at = c.get("at") or [0, 0]
+                                sz = c.get("size") or [0, 0]
+                                if sz[0] > 40 and sz[1] > 40:
+                                    lx, ly, lw, lh = int(at[0]), int(at[1]), int(sz[0]), int(sz[1])
+                                    region = [lx, ly, lw, lh]
+                                    phys_offset = [int(round(lx * mon_scale)), int(round(ly * mon_scale))]
+                                    phys_size = [int(round(lw * mon_scale)), int(round(lh * mon_scale))]
+                                    break
+                    fmt = str(req.get("format", "jpeg")).strip().lower()
+                    if fmt == "jpg":
+                        fmt = "jpeg"
+                    if fmt not in ("png", "jpeg"):
+                        raise RuntimeError(f"Unsupported screenshot format: {fmt}")
+                    args = ["grim", "-t", fmt]
+                    if fmt == "jpeg":
+                        quality = max(10, min(100, int(req.get("quality", 80))))
+                        args += ["-q", str(quality)]
+                    hud_collapsed = collapse_hud_drawer(henv, region)
+                    if region:
+                        args += ["-g", f"{region[0]},{region[1]} {region[2]}x{region[3]}"]
+                    cap_scale = float(req.get("scale", 1.0))
+                    if abs(cap_scale - 1.0) > 1e-3:
+                        args += ["-s", str(round(cap_scale, 3))]
+                    args += ["-"]
+                    img_bytes = run_as_user(henv, args)
+                    b64 = base64.b64encode(img_bytes).decode("ascii")
+                    resp = {
+                        "ok": True,
+                        "format": fmt,
+                        "img_b64": b64,
+                        "bytes": len(img_bytes),
+                        "clients": clients_out,
+                        "region": region,
+                        "phys_offset": phys_offset,
+                        "phys_size": phys_size,
+                        "hud_collapsed": hud_collapsed,
+                        "ms": round((time.perf_counter() - t0) * 1000, 1),
+                    }
+
+                elif op == "wait_title":
+                    resp = wait_for_title_change(
+                        henv,
+                        window_scope=req.get("window_scope"),
+                        prev_title=str(req.get("prev_title") or ""),
+                        timeout_s=float(req.get("timeout_s", 4.0)),
+                        poll_ms=float(req.get("poll_ms", 20.0)),
+                        settle_ms=float(req.get("settle_ms", 0.0)),
+                        ignore_substrings=req.get("ignore_substrings"),
+                        require_substrings=req.get("require_substrings"),
+                    )
 
                 elif op in ("act", "move", "click", "scroll", "type", "key"):
                     if op == "act":
@@ -947,10 +1211,14 @@ def main():
                         step["do"] = op
                         burst = {"steps": [step], "park": bool(req.get("park", False)), "focus": req.get("focus")}
                     if agent is not None:
-                        agent["last_action_ms"] = int(time.time() * 1000)
-                        if "scope" in req:
-                            agent["scope"] = str(req.get("scope") or "")[:28]
-                        publish_agents(henv, mine=agent)
+                        now_ms = int(time.time() * 1000)
+                        new_scope = str(req.get("scope") or "")[:28] if "scope" in req else agent.get("scope", "")
+                        scope_changed = new_scope != agent.get("scope", "")
+                        agent["last_action_ms"] = now_ms
+                        agent["scope"] = new_scope
+                        if scope_changed or (now_ms - last_agent_publish_ms) >= 1500:
+                            publish_agents(henv, mine=agent)
+                            last_agent_publish_ms = now_ms
                     resp = perform_actions(henv, mon, pointer, pointer_err, burst)
                     resp["ms"] = round((time.perf_counter() - t0) * 1000, 1)
 
@@ -1026,6 +1294,8 @@ def main():
 
             except PausedError as e:
                 resp = {"ok": False, "paused": True, "error": str(e)}
+            except LockedError as e:
+                resp = {"ok": False, "locked": True, "error": str(e)}
             except ContendedError as e:
                 resp = {"ok": False, "contended": True, "error": str(e)}
             except Exception as e:

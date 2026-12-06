@@ -26,7 +26,7 @@ import subprocess
 import sys
 import time
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 SHARE = "/usr/share/omarchy-pilot"
 BAR_PLUGIN_ID = "k4c.omarchy-pilot"
 BLOCK_BEGIN = "-- >>> omarchy-pilot (managed block: delete it to opt out)"
@@ -351,6 +351,31 @@ def status() -> dict:
     raise RuntimeError("worker.py not found")
 
 
+def _packaged_matches(assets: dict | None, bar_assets: dict | None, version: str | None = None) -> bool:
+    """Return True only when the packaged /usr/share/omarchy-pilot install matches the requested assets/version."""
+    expected_ver = (version or VERSION).strip()
+    try:
+        with open(f"{SHARE}/VERSION", encoding="utf-8") as f:
+            if f.read().strip() != expected_ver:
+                return False
+        pkg_files = {
+            f"{SHARE}/hud/shell.qml": (assets or {}).get("shell.qml"),
+            "/usr/bin/omarchy-pilot-hud-cmd": (assets or {}).get("omarchy-pilot-hud-cmd"),
+            f"{SHARE}/bar-plugin/manifest.json": (bar_assets or {}).get("manifest.json"),
+            f"{SHARE}/bar-plugin/Panel.qml": (bar_assets or {}).get("Panel.qml"),
+        }
+        for path, wanted in pkg_files.items():
+            if not os.path.isfile(path):
+                return False
+            if wanted is not None:
+                with open(path, encoding="utf-8") as f:
+                    if f.read() != wanted:
+                        return False
+        return True
+    except OSError:
+        return False
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     cmd = argv[0] if argv else "status"
@@ -360,11 +385,14 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(setup(label=label, bindings="--no-bindings" not in argv), indent=2))
         elif cmd == "setup-from-stdin":             # controller -> SSH: {"assets": {...}, "bar_assets": {...}, "label": ..., "version": ...}
             payload = json.load(sys.stdin)
-            packaged = os.path.isfile(f"{SHARE}/hud/shell.qml") and os.path.isfile(f"{SHARE}/bar-plugin/manifest.json")
-            print(json.dumps(setup(label=payload.get("label"), assets=None if packaged else payload["assets"],
+            assets = payload.get("assets")
+            bar_assets = payload.get("bar_assets")
+            ver = payload.get("version", VERSION)
+            packaged = _packaged_matches(assets, bar_assets, ver)
+            print(json.dumps(setup(label=payload.get("label"), assets=None if packaged else assets,
                                    bindings=payload.get("bindings", True),
-                                   version=VERSION if packaged else payload.get("version", VERSION),
-                                   bar_assets=None if packaged else payload.get("bar_assets"))))
+                                   version=VERSION if packaged else ver,
+                                   bar_assets=None if packaged else bar_assets)))
         elif cmd == "status":
             print(json.dumps(status(), indent=2))
         elif cmd in ("pause", "resume", "paused"):

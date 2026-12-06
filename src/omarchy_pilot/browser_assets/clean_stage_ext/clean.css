@@ -1,0 +1,66 @@
+/* Hide Wikimedia fundraising / site notices and common cookie / newsletter walls */
+#centralNotice,
+.cn-fundraising,
+#siteNotice,
+#fundraising,
+.frb,
+.frb-nag,
+.banner-container,
+#onetrust-banner-sdk,
+#onetrust-consent-sdk,
+#CybotCookiebotDialog,
+.qc-cmp2-container,
+.fc-consent-root,
+[id*="cookie-banner" i],
+[class*="cookie-banner" i],
+[id*="cookie-consent" i],
+[class*="cookie-consent" i],
+ytd-mealbar-promo-renderer {
+  display: none !important;
+  visibility: hidden !important;
+  height: 0 !important;
+  max-height: 0 !important;
+  overflow: hidden !important;
+  pointer-events: none !important;
+}
+
+/* Broadcast Stage framing for Wikipedia: eliminate wasted top header/talk/languages/banner/TOC chrome */
+#wmde-banner-app,
+.wmde-banner,
+.wmde-banner-wrapper,
+.wmde-banner-slide,
+#vector-page-titlebar-toc,
+.vector-sticky-header,
+table.ambox,
+.ambox,
+.ombox,
+.cmbox,
+.tmbox,
+.mbox-small,
+table.metadata,
+.hatnote,
+.shortdescription,
+.box-Update,
+body.skin-vector-2022 .vector-header-container,
+body.skin-vector-2022 .vector-page-toolbar,
+body.skin-vector-2022 #siteSub,
+body.skin-vector-2022 .vector-pinnable-header,
+body.skin-vector-2022 #p-lang-btn,
+body.skin-vector-2022 .mw-editsection {
+  display: none !important;
+  visibility: hidden !important;
+  height: 0 !important;
+  pointer-events: none !important;
+}
+body.skin-vector-2022 .mw-page-container {
+  padding-top: 4px !important;
+}
+body.skin-vector-2022 .mw-body-header {
+  margin-top: 0 !important;
+  padding-top: 2px !important;
+}
+body.skin-vector-2022 .infobox img {
+  max-height: 210px !important;
+  width: auto !important;
+  object-fit: contain !important;
+}

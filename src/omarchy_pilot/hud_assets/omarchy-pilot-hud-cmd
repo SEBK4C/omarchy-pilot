@@ -2,6 +2,7 @@
 # Fast command helper for the Omarchy Pilot bar menu, overlay, and hotkeys.
 # Usage: omarchy-pilot-hud-cmd prev | next | clear | toggle | open | close | collapse
 #        omarchy-pilot-hud-cmd pause | resume | toggle-pause | paused
+#        omarchy-pilot-hud-cmd stage-on | stage-off | toggle-stage | stage-status
 #
 # pause / resume is the human-takeover switch: while paused, the pilot worker on this
 # machine refuses every screenshot and every click, whoever is asking. Only this command
@@ -9,27 +10,49 @@
 # controllers have no way to un-pause.
 set -eu
 ACTION="${1:-toggle}"
-STATE_DIR="$HOME/.local/state/omarchy-pilot-hud"
+STATE_DIR="${HUD_DIR:-$HOME/.local/state/omarchy-pilot-hud}"
 mkdir -p "$STATE_DIR"
 TS="$(date +%s%N 2>/dev/null || date +%s)"
 CTL="$STATE_DIR/control.json"
+STAGE="$STATE_DIR/stage.json"
 PLUGIN_ID="k4c.omarchy-pilot"
 
-is_paused() { grep -q '"paused": *true' "$CTL" 2>/dev/null; }
+is_paused() { grep -Eq '"paused"[[:space:]]*:[[:space:]]*true' "$CTL" 2>/dev/null; }
+is_stage_hidden() { grep -Eq '"hidden"[[:space:]]*:[[:space:]]*true' "$STAGE" 2>/dev/null; }
 
+PRINT_STAGE=0
 case "$ACTION" in
+  -h|--help|help)
+    printf 'Usage: omarchy-pilot-hud-cmd <action>\n'
+    printf '  Bar/HUD:  prev | next | clear | toggle | open | close | collapse\n'
+    printf '  Pause:    pause | resume | toggle-pause | paused\n'
+    printf '  Stage:    stage-on | stage-off | toggle-stage | stage-status\n'
+    exit 0 ;;
   paused)
     if is_paused; then echo paused; else echo running; fi
     exit 0 ;;
   toggle-pause)
     if is_paused; then ACTION=resume; else ACTION=pause; fi ;;
+  stage-status)
+    if is_stage_hidden; then echo hidden; else echo visible; fi
+    exit 0 ;;
+  toggle-stage)
+    PRINT_STAGE=1
+    if is_stage_hidden; then ACTION=stage-on; else ACTION=stage-off; fi ;;
 esac
 
 case "$ACTION" in
   pause|resume)
     P=false; [ "$ACTION" = pause ] && P=true
-    printf '{"paused": %s, "by": "human", "ts": "%s"}\n' "$P" "$TS" > "$CTL.tmp"
-    mv "$CTL.tmp" "$CTL"
+    printf '{"paused": %s, "by": "human", "ts": "%s"}\n' "$P" "$TS" > "$CTL.tmp.$$"
+    mv "$CTL.tmp.$$" "$CTL"
+    exit 0 ;;
+  stage-on|stage-off)
+    H=false; ST=visible
+    [ "$ACTION" = stage-off ] && { H=true; ST=hidden; }
+    printf '{"hidden": %s, "ts": "%s"}\n' "$H" "$TS" > "$STAGE.tmp.$$"
+    mv "$STAGE.tmp.$$" "$STAGE"
+    [ "$PRINT_STAGE" = 1 ] && printf '%s\n' "$ST"
     exit 0 ;;
 esac
 
@@ -46,24 +69,30 @@ if command -v omarchy-shell >/dev/null 2>&1; then
   esac
 fi
 
-if [ "$ACTION" = "clear" ] && [ -f "$STATE_DIR/state.json" ]; then
+if [ "$ACTION" = "clear" ]; then
   python3 -c '
 import json, os, sys
 p = sys.argv[1]
 try:
-    d = json.load(open(p, "r", encoding="utf-8"))
+    with open(p, "r", encoding="utf-8") as f:
+        d = json.load(f)
+    if not isinstance(d, dict):
+        d = {}
 except Exception:
     d = {}
 d["overlays"] = []
 d["spotlight"] = False
 d["expires_at_ms"] = 0
-tmp = p + ".tmp"
+d["activity"] = {"active": False, "busy": False, "phase": "idle"}
+d["toast"] = None
+d["ripple"] = None
+tmp = f"{p}.tmp.{os.getpid()}"
 with open(tmp, "w", encoding="utf-8") as f:
     json.dump(d, f, indent=2)
 os.replace(tmp, p)
 ' "$STATE_DIR/state.json"
 fi
 
-TMP="$STATE_DIR/cmd.json.tmp"
+TMP="$STATE_DIR/cmd.json.tmp.$$"
 printf '{"action":"%s","ts":"%s"}\n' "$ACTION" "$TS" > "$TMP"
 mv "$TMP" "$STATE_DIR/cmd.json"

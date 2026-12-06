@@ -82,6 +82,8 @@ class LocalPreRedactResult:
     lines_scanned: int = 0
     ocr_mode: str = "full"       # full | incremental | cached | none
     ocr_rows: int = 0            # pixel rows actually OCRed this time
+    # Ephemeral in-memory subset of caller-supplied public phrases found in OCR lines (NEVER serialized!)
+    matched_phrases: list[str] = field(default_factory=list, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -275,6 +277,11 @@ class LocalPreUploadRedactor:
         self.frame_cache = frame_cache
         self._cache: OrderedDict[str, _CachedFrame] = OrderedDict()
 
+    def warmup(self) -> None:
+        """Pre-load the ONNX OCR engine once so the first real capture avoids cold init latency."""
+        if self.enabled and self.scan_fn is _default_scan:
+            _IndraSingleton.get()
+
     # ---- Stage 1 with the exact frame cache ---------------------------------
     def _bands(self, changed_rows: np.ndarray, height: int) -> list[tuple[int, int, int, int]]:
         """Group changed rows into (band_y0, band_y1, core_y0, core_y1); core = rows that really changed."""
@@ -299,14 +306,27 @@ class LocalPreUploadRedactor:
             bands.append((b0, b1, c0, c1))
         return bands
 
-    def _scan(self, gray: np.ndarray, cache_key: str | None):
-        """Returns (hits, lines_scanned, engine, mode, rows_ocred)."""
+    def _scan(self, gray: np.ndarray, cache_key: str | None, probe_phrases: list[str] | None = None):
+        """Returns (hits, lines_scanned, engine, mode, rows_ocred, matched_phrases)."""
         prev = self._cache.get(cache_key) if (cache_key is not None and self.frame_cache) else None
+        matched_phrases: list[str] = []
+
+        def _match_probes(lines: list[tuple[list[int], str]]) -> list[str]:
+            if not probe_phrases or not lines:
+                return []
+            # Join recognized line text ephemerally in local scope only; never store or return raw text!
+            haystack = " \n ".join(t for _, t in lines).lower()
+            out_p: list[str] = []
+            for ph in probe_phrases:
+                p_low = ph.strip().lower()
+                if len(p_low) >= 2 and p_low in haystack:
+                    out_p.append(ph)
+            return out_p
 
         def full():
             lines, engine = self.scan_fn(gray)
             hits = [(box, h) for box, text in lines if (h := _match_secret_rules(text))]
-            return hits, len(lines), engine, "full", gray.shape[0]
+            return hits, len(lines), engine, "full", gray.shape[0], _match_probes(lines)
 
         if prev is None or prev.gray.shape != gray.shape or prev.engine == "none":
             result = full()
@@ -314,13 +334,17 @@ class LocalPreUploadRedactor:
             changed = (prev.gray != gray).any(axis=1)
             n_changed = int(changed.sum())
             if n_changed == 0:
-                result = (prev.hits, prev.lines, prev.engine, "cached", 0)
+                if probe_phrases:
+                    # Caller asked for viewport visibility probes on an unchanged frame: run probe scan
+                    result = full()
+                else:
+                    result = (prev.hits, prev.lines, prev.engine, "cached", 0, [])
             else:
                 height = gray.shape[0]
                 bands = self._bands(changed, height)
                 rows = sum(b1 - b0 for b0, b1, _, _ in bands)
                 result = None
-                if rows <= self.FULL_SCAN_FRACTION * height:
+                if rows <= self.FULL_SCAN_FRACTION * height and not probe_phrases:
                     hits = [(box, h) for box, h in prev.hits if not changed[max(0, box[1]):max(0, box[3]) + 1].any()]
                     new_lines = 0
                     engine = prev.engine
@@ -341,7 +365,7 @@ class LocalPreUploadRedactor:
                         if hits is None:
                             break
                     if hits is not None:
-                        result = (hits, prev.lines + new_lines, engine, "incremental", rows)
+                        result = (hits, prev.lines + new_lines, engine, "incremental", rows, [])
                 if result is None:
                     result = full()
 
@@ -360,6 +384,7 @@ class LocalPreUploadRedactor:
         region_offset: tuple[int, int] = (0, 0),
         scale: float = 1.0,
         cache_key: str | None = None,
+        probe_phrases: list[str] | None = None,
     ) -> tuple[Image.Image, LocalPreRedactResult]:
         if not self.enabled:
             return img, LocalPreRedactResult(False, "disabled", 0.0, ocr_mode="none")
@@ -387,7 +412,7 @@ class LocalPreUploadRedactor:
 
         # Stage 1: local OCR (Indra ONNX -> Tesseract fallback), skipped where the pixels did not change
         gray = np.array(img.convert("L"))
-        hits, n_lines, engine, mode, rows = self._scan(gray, cache_key)
+        hits, n_lines, engine, mode, rows, matched_phrases = self._scan(gray, cache_key, probe_phrases=probe_phrases)
         for box, labels in hits:
             boxes.append(box)
             for h in labels:
@@ -396,7 +421,7 @@ class LocalPreUploadRedactor:
 
         ms = (time.perf_counter() - t0) * 1000.0
         if not boxes:
-            return img, LocalPreRedactResult(False, engine, ms, [], [], n_lines, mode, rows)
+            return img, LocalPreRedactResult(False, engine, ms, [], [], n_lines, mode, rows, matched_phrases)
 
         redacted = _shield_pre_redacted(img, boxes, pad=18)
-        return redacted, LocalPreRedactResult(True, engine, ms, boxes, rules_hit, n_lines, mode, rows)
+        return redacted, LocalPreRedactResult(True, engine, ms, boxes, rules_hit, n_lines, mode, rows, matched_phrases)

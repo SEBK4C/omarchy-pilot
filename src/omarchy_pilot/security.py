@@ -133,6 +133,8 @@ class CredentialGuard:
         self,
         img: Image.Image,
         clients: list[dict[str, Any]] | None = None,
+        *,
+        preencoded_data_url: str | None = None,
     ) -> tuple[Image.Image, CredentialAudit]:
         clients = clients or []
         pm_boxes: list[list[int]] = []
@@ -147,13 +149,19 @@ class CredentialGuard:
                 if sz[0] > 0 and sz[1] > 0:
                     pm_boxes.append([int(at[0]), int(at[1]), int(at[0] + sz[0]), int(at[1] + sz[1])])
 
-        nr: NoulResult = self.backend.check_noul(
-            img,
+        noul_kw: dict[str, Any] = dict(
             instructions=CREDENTIAL_NOUL_QUESTION,
             true_desc=CREDENTIAL_NOUL_TRUE,
             false_desc=CREDENTIAL_NOUL_FALSE,
             cutoff=0.70,
         )
+        if preencoded_data_url:
+            try:
+                nr: NoulResult = self.backend.check_noul(img, preencoded_data_url=preencoded_data_url, **noul_kw)
+            except TypeError:
+                nr = self.backend.check_noul(img, **noul_kw)
+        else:
+            nr = self.backend.check_noul(img, **noul_kw)
         total_ms = nr.latency_ms
         total_cost = nr.cost_usd
         flagged = (nr.p_yes >= self.flag_threshold) or bool(pm_boxes)

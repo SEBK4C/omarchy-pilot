@@ -5,6 +5,7 @@ dist/
 build/
 *.egg-info/
 runs/
+bench/live_stage/transcripts/
 .DS_Store
 packaging/arch/.build/
 packaging/arch/out/

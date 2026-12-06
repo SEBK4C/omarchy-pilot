@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "k4c.omarchy-pilot",
   "name": "Omarchy Pilot",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "author": "k4c",
   "license": "MIT",
-  "description": "Native Omarchy top-bar control center for Omarchy Pilot: host badge, connected AI agents, human-takeover pause switch, and redacted screenshot audit history.",
+  "description": "Native Omarchy top-bar control center for Omarchy Pilot: live AI activity & phase indicator, step timeline, Stage HUD toggle, human-takeover pause switch, and redacted screenshot audit history.",
   "kinds": ["bar-widget"],
   "activation": "eager",
   "entryPoints": {
@@ -13,13 +13,14 @@
   },
   "barWidget": {
     "displayName": "Omarchy Pilot",
-    "description": "Shows this PC's pilot host name, active AI agents, pause/resume toggle, and a browsable dropdown of redacted screenshots.",
+    "description": "Shows live AI activity, step timeline, Stage HUD controls, connected agents, pause/resume toggle, and redacted screenshot audit history.",
     "category": "AI",
     "aliases": ["pilot", "omarchy-pilot"],
     "allowMultiple": false,
     "defaultSection": "right",
     "defaults": {
-      "showHostInBar": true
+      "showHostInBar": true,
+      "showPhaseInBar": true
     },
     "schema": [
       {
@@ -28,6 +29,13 @@
         "label": "Show PC name in bar",
         "defaultValue": true,
         "description": "Display the short host label beside the Pilot status indicator in the top bar (useful on projectors)."
+      },
+      {
+        "key": "showPhaseInBar",
+        "type": "boolean",
+        "label": "Show Live Phase",
+        "defaultValue": true,
+        "description": "Display compact active AI phase & spinner in the top bar while acting"
       }
     ]
   }

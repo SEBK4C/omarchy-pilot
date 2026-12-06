@@ -45,10 +45,7 @@ def install_hud(host: str, label: str | None = None, bindings: bool = True) -> d
         "bindings": bindings,
     }
     if target in ("local", "localhost", "127.0.0.1"):
-        packaged = (
-            pathlib.Path(node_setup.SHARE, "hud", "shell.qml").is_file()
-            and pathlib.Path(node_setup.SHARE, "bar-plugin", "manifest.json").is_file()
-        )
+        packaged = node_setup._packaged_matches(payload["assets"], payload["bar_assets"], __version__)
         res = node_setup.setup(
             label=display_label,
             assets=None if packaged else payload["assets"],

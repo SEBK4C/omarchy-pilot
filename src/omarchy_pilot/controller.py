@@ -11,7 +11,7 @@ Core `OmarchyPilot` controller:
 from __future__ import annotations
 
 import base64
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 import datetime as dt
 import hashlib
 import html
@@ -19,8 +19,11 @@ import io
 import json
 import os
 import pathlib
+import queue
+import re
 import shutil
 import subprocess
+import threading
 import time
 import uuid
 from typing import Any
@@ -29,7 +32,7 @@ from PIL import Image, ImageDraw, ImageFont, ImageStat
 
 from .decisions import BoxResult, NoulResult, make_backend
 from .layout import solve_annotation_layout
-from .local_redact import LocalPreRedactResult, LocalPreUploadRedactor
+from .local_redact import SECRET_PATTERNS, LocalPreRedactResult, LocalPreUploadRedactor, _match_secret_rules
 from .planner import AnnotationPlan, plan_annotations, plan_route
 from .security import CredentialAudit, CredentialGuard, build_vlog_event
 
@@ -63,51 +66,85 @@ def draw_annotations_on_image(
     boxes: list[dict[str, Any]],
     banner: str | None = None,
 ) -> Image.Image:
-    """Draw highlight boxes, optional crosshairs, and explanatory callouts on a safe (redacted) image."""
-    out = img.copy().convert("RGB")
-    draw = ImageDraw.Draw(out)
-    font = _load_font(18)
-    font_sm = _load_font(15)
+    """Draw subtle transparent highlight boxes, corner ticks, crosshairs, and crisp floating tags."""
+    base = img.convert("RGBA")
+    overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    font = _load_font(17)
+    font_sm = _load_font(14)
 
     for b in boxes:
         x0, y0, x1, y1 = int(b["x0"]), int(b["y0"]), int(b["x1"]), int(b["y1"])
-        rgb = _hex_to_rgb(b.get("color", "#3fb950"))
-        draw.rectangle([x0, y0, x1, y1], outline=rgb, width=4)
+        r, g, bl = _hex_to_rgb(b.get("color", "#3fb950"))
+        no_box = bool(b.get("no_box")) or x1 <= x0 or y1 <= y0
 
-        if b.get("show_crosshair"):
-            cx = (x0 + x1) // 2
-            cy = (y0 + y1) // 2
-            draw.line([(cx - 14, cy), (cx + 14, cy)], fill=(255, 75, 75), width=3)
-            draw.line([(cx, cy - 14), (cx, cy + 14)], fill=(255, 75, 75), width=3)
-            draw.ellipse([cx - 5, cy - 5, cx + 5, cy + 5], outline=(255, 255, 255), width=2)
+        if not no_box:
+            # Whisper-light tint + hairline perimeter + crisp 8px corner ticks
+            draw.rectangle([x0, y0, x1, y1], fill=(r, g, bl, 16), outline=(r, g, bl, 95), width=1)
+            arm = max(5, min(10, (x1 - x0) // 3, (y1 - y0) // 2))
+            tick = (r, g, bl, 185)
+            # Top-left
+            draw.line([(x0, y0 + arm), (x0, y0), (x0 + arm, y0)], fill=tick, width=2)
+            # Top-right
+            draw.line([(x1 - arm, y0), (x1, y0), (x1, y0 + arm)], fill=tick, width=2)
+            # Bottom-right
+            draw.line([(x1, y1 - arm), (x1, y1), (x1 - arm, y1)], fill=tick, width=2)
+            # Bottom-left
+            draw.line([(x0 + arm, y1), (x0, y1), (x0, y1 - arm)], fill=tick, width=2)
+
+            if b.get("show_crosshair"):
+                cx = (x0 + x1) // 2
+                cy = (y0 + y1) // 2
+                draw.line([(cx - 10, cy), (cx + 10, cy)], fill=(255, 85, 85, 155), width=2)
+                draw.line([(cx, cy - 10), (cx, cy + 10)], fill=(255, 85, 85, 155), width=2)
+                draw.ellipse([cx - 4, cy - 4, cx + 4, cy + 4], outline=(255, 255, 255, 165), width=1)
 
         title = b.get("title") or ""
         expl = b.get("explanation") or ""
         if title:
-            ly = max(10, y0 - 34)
+            ly = max(10, y0 - 32)
             tb = draw.textbbox((x0, ly), title, font=font)
-            draw.rectangle([tb[0] - 6, tb[1] - 4, tb[2] + 6, tb[3] + 4], fill=(12, 16, 24), outline=rgb, width=2)
-            draw.text((x0, ly), title, fill=(240, 248, 255), font=font)
-        if expl:
-            ey = min(out.height - 46, y1 + 8)
-            short = expl if len(expl) <= 95 else expl[:92] + "..."
-            tb2 = draw.textbbox((x0, ey), short, font=font_sm)
-            # Keep callout inside image bounds
-            dx = max(0, (tb2[2] + 12) - out.width)
-            draw.rectangle(
-                [tb2[0] - dx - 6, tb2[1] - 4, tb2[2] - dx + 6, tb2[3] + 4],
-                fill=(15, 20, 30),
-                outline=rgb,
+            px0 = max(6, tb[0] - 6)
+            px1 = min(base.width - 6, tb[2] + 6)
+            dx = (tb[0] - 6) - px0
+            if px1 - tb[2] - 6 < 0:
+                dx = (base.width - 12) - tb[2]
+                px0 = max(6, tb[0] + dx - 6)
+                px1 = min(base.width - 6, tb[2] + dx + 6)
+            draw.rounded_rectangle(
+                [px0, max(4, tb[1] - 4), px1, min(base.height - 4, tb[3] + 4)],
+                radius=6,
+                fill=(12, 16, 24, 224),
+                outline=(r, g, bl, 155),
                 width=1,
             )
-            draw.text((x0 - dx, ey), short, fill=(225, 232, 245), font=font_sm)
+            draw.text((x0 + dx if px1 < base.width else x0, ly), title, fill=(242, 247, 255, 248), font=font)
+        if expl:
+            ey = min(base.height - 44, y1 + 8)
+            short = expl if len(expl) <= 95 else expl[:92] + "..."
+            tb2 = draw.textbbox((x0, ey), short, font=font_sm)
+            dx = max(0, (tb2[2] + 12) - base.width)
+            draw.rounded_rectangle(
+                [max(6, tb2[0] - dx - 6), tb2[1] - 4, min(base.width - 6, tb2[2] - dx + 6), tb2[3] + 4],
+                radius=6,
+                fill=(15, 20, 30, 224),
+                outline=(r, g, bl, 130),
+                width=1,
+            )
+            draw.text((max(12, x0 - dx), ey), short, fill=(225, 232, 245, 245), font=font_sm)
 
     if banner:
-        tb = draw.textbbox((16, out.height - 40), banner, font=font)
-        draw.rectangle([tb[0] - 8, tb[1] - 6, tb[2] + 8, tb[3] + 6], fill=(12, 16, 24), outline=(88, 166, 255), width=1)
-        draw.text((16, out.height - 40), banner, fill=(255, 235, 130), font=font)
+        tb = draw.textbbox((16, base.height - 40), banner, font=font)
+        draw.rounded_rectangle(
+            [tb[0] - 8, tb[1] - 6, tb[2] + 8, tb[3] + 6],
+            radius=7,
+            fill=(12, 16, 24, 224),
+            outline=(88, 166, 255, 160),
+            width=1,
+        )
+        draw.text((16, base.height - 40), banner, fill=(255, 235, 130, 250), font=font)
 
-    return out
+    return Image.alpha_composite(base, overlay).convert("RGB")
 
 
 def _box_mean_luminance(img: Image.Image, x0: int, y0: int, x1: int, y1: int) -> float:
@@ -161,7 +198,110 @@ class PointerContended(RuntimeError):
     """The cursor was not on target right before a click (someone is using the mouse)."""
 
 
+class DesktopLocked(RuntimeError):
+    """The desktop screen is locked; ask the human to unlock before automating."""
+
+
 AGENT_COLORS = ["#3B82F6", "#10B981", "#F59E0B", "#EC4899", "#8B5CF6", "#06B6D4", "#F97316", "#84CC16"]
+
+_HUD_PHASE_LABELS: dict[str, str] = {
+    "idle": "Idle",
+    "capturing": "Capturing screen",
+    "redacting": "CredentialGuard",
+    "locating": "Locating target",
+    "clicking": "Clicking",
+    "typing": "Typing input",
+    "waiting": "Waiting for UI",
+    "backtracking": "Backtracking",
+    "auditing": "Auditing",
+    "annotating": "Annotating",
+    "navigating": "Navigating",
+    "deciding": "Choosing link",
+    "scrolling": "Scrolling",
+    "done": "Done",
+    "error": "Blocked",
+    "paused": "Paused",
+}
+
+BANNER_PROBE_PHRASES: tuple[str, ...] = (
+    "the internet is changing",
+    "proceed with the donation",
+    "your donation helps",
+    "donation account:",
+    "donate €",
+    "donate $",
+    "wikimedia e. v.",
+    "support wikipedia",
+    "accept all cookies",
+    "manage cookies",
+    "subscribe to continue",
+)
+
+
+def detect_banner_in_text(text: str) -> str | None:
+    """Return matching banner signature phrase if `text` shows a donation/ad/cookie banner, else None."""
+    low = (text or "").strip().lower()
+    if not low:
+        return None
+    for phrase in BANNER_PROBE_PHRASES:
+        if phrase in low:
+            return phrase
+    if "fundraising" in low and ("donate" in low or "wikipedia" in low):
+        return "fundraising"
+    return None
+
+_HUD_SECRET_PATTERNS: list[re.Pattern[str]] = [
+    *(rx for _, rx in SECRET_PATTERNS),
+    re.compile(r"\bsk-(?:proj|ant|or-v1|live|test|demo|svcacct)?-?[A-Za-z0-9_-]{6,}", re.I),
+    re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{4,}", re.I),
+    re.compile(r"\btoken\s*[:=]\s*['\"]?[^\s'\"*•]{4,}", re.I),
+    re.compile(r"\btoken\s+(?=[A-Za-z0-9._~+/=-]*(?:secret|tok_|ghp_|sk-|eyJ|[0-9_-]))[A-Za-z0-9._~+/=-]{6,}", re.I),
+    re.compile(r"\b(?:api[_-]?key|vault[_-]?key|secret|password|passwd|auth[_-]?key|credential)\s*[:=]\s*['\"]?[^\s'\"*•]{4,}", re.I),
+    re.compile(r"\bop://[^\s'\"]+", re.I),
+    re.compile(r"\bvault-[A-Za-z0-9_-]{8,}", re.I),
+]
+
+
+def _has_hud_secret(text: str) -> bool:
+    if not text:
+        return False
+    if _match_secret_rules(text):
+        return True
+    return any(rx.search(text) for rx in _HUD_SECRET_PATTERNS)
+
+
+def _sanitize_hud_text(text: Any, *, secret: bool = False, max_len: int = 96) -> str:
+    """Collapse whitespace, redact secret/token patterns, and truncate cleanly for HUD state."""
+    if secret:
+        return "••••••"
+    if text is None:
+        return ""
+    clean = re.sub(r"\s+", " ", str(text)).strip()
+    if not clean:
+        return ""
+
+    redacted = clean
+    matched = bool(_match_secret_rules(redacted))
+    for rx in _HUD_SECRET_PATTERNS:
+        if rx.search(redacted):
+            matched = True
+            redacted = rx.sub("[redacted secret]", redacted)
+
+    if matched and (redacted == clean or bool(_match_secret_rules(redacted))):
+        redacted = "[redacted secret]"
+
+    if max_len > 0 and len(redacted) > max_len:
+        if max_len <= 1:
+            return redacted[:max_len]
+        return redacted[: max_len - 1].rstrip() + "…"
+    return redacted
+
+
+def _summarize_typed_input(type_text: str, *, submit: bool = False, secret: bool = False) -> str:
+    """Summarize typed input for HUD telemetry without ever storing raw text."""
+    is_sec = secret or _has_hud_secret(type_text)
+    base = "Typed secret (••••••)" if is_sec else f"Typed {len(type_text)} chars"
+    return f"{base} + Enter" if submit else base
 
 
 def worker_command(extra: str = "") -> tuple[list[str], str]:
@@ -175,9 +315,13 @@ def worker_command(extra: str = "") -> tuple[list[str], str]:
 
 class RemoteOmarchy:
     def __init__(self, host: str = "local"):
-        self.host = host
+        from .hosts import resolve_host
+        resolved_target, _resolved_label = resolve_host(host)
+        self.host = resolved_target
+        self.requested_host = host
+        self._rpc_lock = threading.Lock()
         local_argv, remote_cmd = worker_command()
-        if host in ("local", "localhost", "127.0.0.1"):
+        if self.host in ("local", "localhost", "127.0.0.1"):
             self.proc = subprocess.Popen(
                 local_argv,
                 stdin=subprocess.PIPE,
@@ -188,7 +332,7 @@ class RemoteOmarchy:
             )
         else:
             self.proc = subprocess.Popen(
-                ["ssh", "-o", "BatchMode=yes", host, remote_cmd],
+                ["ssh", "-o", "BatchMode=yes", self.host, remote_cmd],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -212,9 +356,10 @@ class RemoteOmarchy:
 
     def call(self, payload: dict[str, Any]) -> dict[str, Any]:
         assert self.proc.stdin and self.proc.stdout
-        self.proc.stdin.write(json.dumps(payload) + "\n")
-        self.proc.stdin.flush()
-        line = self.proc.stdout.readline()
+        with self._rpc_lock:
+            self.proc.stdin.write(json.dumps(payload) + "\n")
+            self.proc.stdin.flush()
+            line = self.proc.stdout.readline()
         if not line:
             err = self.proc.stderr.read() if self.proc.stderr else ""
             raise RuntimeError(f"Worker closed unexpectedly: {err}")
@@ -222,17 +367,30 @@ class RemoteOmarchy:
         if not resp.get("ok"):
             if resp.get("paused"):
                 raise PilotPaused(resp.get("error") or "Paused by the human at the machine.")
+            if resp.get("locked"):
+                raise DesktopLocked(resp.get("error") or "Desktop is locked.")
             if resp.get("contended"):
                 raise PointerContended(resp.get("error") or "Pointer contended.")
             raise RuntimeError(f"Worker error on {payload.get('op')}: {resp}")
         return resp
 
-    def screenshot(self, region: list[int] | None = None) -> tuple[Image.Image, float]:
+    def screenshot(
+        self,
+        region: list[int] | None = None,
+        fmt: str = "png",
+        quality: int = 85,
+        scale: float = 1.0,
+    ) -> tuple[Image.Image, float]:
         req: dict[str, Any] = {"op": "screenshot"}
         if region:
             req["region"] = region
+        if fmt != "png":
+            req["format"] = fmt
+            req["quality"] = int(quality)
+        if abs(float(scale) - 1.0) > 1e-3:
+            req["scale"] = round(float(scale), 3)
         r = self.call(req)
-        raw = base64.b64decode(r["png_b64"])
+        raw = base64.b64decode(r.get("img_b64") or r["png_b64"])
         return Image.open(io.BytesIO(raw)).convert("RGB"), float(r["ms"])
 
     def close(self):
@@ -260,15 +418,41 @@ class OmarchyPilot:
         agent_color: str | None = None,
         park_cursor: bool | None = None,
         pause_wait_s: float | None = None,
+        capture_format: str = "png",
+        capture_quality: int = 85,
+        capture_scale: float = 1.0,
+        async_audit: bool = False,
+        show_hud: bool = True,
     ):
-        self.host = host
+        from .hosts import resolve_host
+        resolved_target, _resolved_label = resolve_host(host)
+        self.host = resolved_target
+        self.requested_host = host
         self.backend_name = backend_name
         self.planner_key = planner_key
+        self.capture_format = capture_format
+        self.capture_quality = int(capture_quality)
+        self.capture_scale = float(capture_scale)
+        self.async_audit = bool(async_audit)
+        self.show_hud = bool(show_hud)
+        self._audit_queue: queue.Queue[Any] | None = None
+        self._audit_thread: threading.Thread | None = None
+        self._guard_pool = ThreadPoolExecutor(max_workers=2)
+        self._hud_lock = threading.Lock()
+        self._hud_activity: dict[str, Any] | None = None
+        self._hud_toast: dict[str, Any] | None = None
+        self._hud_push_pending: bool = False
+        self._action_depth: int = 0
+        self.hud_topic: str = ""
+        self.hud_summary: str = ""
         self.api_key = resolve_openrouter_key()
         self.backend = make_backend(backend_name)
         self.local_redactor = LocalPreUploadRedactor(enabled=pre_redact_local)
+        if pre_redact_local:
+            # Pre-warm Indra ONNX singleton in background so hop 1 does not pay ~1.1s cold model init
+            self._guard_pool.submit(self.local_redactor.warmup)
         self.guard = CredentialGuard(self.backend)
-        self.remote = RemoteOmarchy(host=host)
+        self.remote = RemoteOmarchy(host=self.host)
         self.run_id = run_id or f"run-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
         default_runs = pathlib.Path.home() / ".local" / "state" / "omarchy-pilot" / "runs" / self.run_id
         self.out_dir = out_dir or default_runs
@@ -297,8 +481,50 @@ class OmarchyPilot:
         self.total_cost_usd: float = 0.0
         self.credential_alerts: int = 0
         self.pre_redacted_count: int = 0
+        if self.async_audit:
+            self._audit_queue = queue.Queue()
+            self._audit_thread = threading.Thread(target=self._audit_worker, name="omarchy-pilot-audit", daemon=True)
+            self._audit_thread.start()
+
+    def _audit_worker(self) -> None:
+        q = self._audit_queue
+        assert q is not None
+        while True:
+            item = q.get()
+            try:
+                if item is None:
+                    return
+                if item == "hud":
+                    self._ensure_hud_state()
+                    with self._hud_lock:
+                        self._hud_push_pending = False
+                    if getattr(self, "show_hud", True):
+                        self._push_hud()
+                else:
+                    fn, args, kwargs = item
+                    fn(*args, **kwargs)
+            except Exception:
+                pass
+            finally:
+                q.task_done()
+
+    def flush_audit(self, timeout_s: float = 15.0) -> None:
+        """Wait for all queued async audit frames, HUD updates, and VictoriaLogs records to finish."""
+        if self._audit_queue is None:
+            return
+        deadline = time.perf_counter() + timeout_s
+        while self._audit_queue.unfinished_tasks > 0 and time.perf_counter() < deadline:
+            time.sleep(0.02)
 
     def close(self):
+        if self._audit_queue is not None:
+            self.flush_audit(timeout_s=15.0)
+            self._audit_queue.put(None)
+            if self._audit_thread is not None:
+                self._audit_thread.join(timeout=5.0)
+            self._audit_queue = None
+            self._audit_thread = None
+        self._guard_pool.shutdown(wait=False)
         self.remote.close()
 
     def __enter__(self):
@@ -397,36 +623,66 @@ class OmarchyPilot:
         except Exception as e:
             return {"sent": False, "error": str(e)}
 
-    def _push_hud(
-        self,
-        frame_img: Image.Image | None = None,
-        frame_meta: dict[str, Any] | None = None,
-    ):
-        frame_name = None
-        frame_b64 = None
-        if frame_img is not None and frame_meta is not None:
-            frame_name = f"{frame_meta['step_num']:03d}_{frame_meta['id']}.png"
-            buf = io.BytesIO()
-            # Resize slightly for instant Qt Image rendering on HUD
-            hud_img = frame_img
-            if hud_img.width > 1280:
-                ratio = 1280 / hud_img.width
-                hud_img = hud_img.resize((1280, int(round(hud_img.height * ratio))), Image.Resampling.LANCZOS)
-            hud_img.save(buf, format="PNG", optimize=True)
-            frame_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-            frame_meta["remote_frame_path"] = f"{self.remote.home}/.local/state/omarchy-pilot-hud/frames/{frame_name}"
+    def _ensure_hud_state(self) -> None:
+        if not hasattr(self, "_hud_lock"):
+            self._hud_lock = threading.Lock()
+        if not hasattr(self, "_hud_activity"):
+            self._hud_activity = None
+        if not hasattr(self, "_hud_toast"):
+            self._hud_toast = None
+        if not hasattr(self, "_hud_stage_card"):
+            self._hud_stage_card = None
+        if not hasattr(self, "_hud_push_pending"):
+            self._hud_push_pending = False
+        if not hasattr(self, "_action_depth"):
+            self._action_depth = 0
+        if not hasattr(self, "show_hud"):
+            self.show_hud = True
+        if not hasattr(self, "hud_topic"):
+            self.hud_topic = ""
+        if not hasattr(self, "hud_summary"):
+            self.hud_summary = ""
 
-        hud_payload = {
-            "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-            "run_id": self.run_id,
-            "headline": self.hud_headline,
-            "spotlight": self.live_spotlight,
-            "expires_at_ms": self.live_expires_at_ms,
-            "ripple": self.last_ripple,
-            "monitor": self.remote.monitor,
-            "credential_alerts": self.credential_alerts,
-            "overlays": self.live_overlays,
-            "frames": [
+    def _build_hud_payload(self, *, include_frames: bool = True) -> dict[str, Any]:
+        self._ensure_hud_state()
+        now_ms = int(time.time() * 1000)
+        with self._hud_lock:
+            if isinstance(self._hud_activity, dict):
+                act_out = dict(self._hud_activity)
+                if act_out.get("active"):
+                    act_out.setdefault("updated_ms", now_ms)
+                    act_out.setdefault("updated_at_ms", act_out["updated_ms"])
+                    if "started_ms" in act_out:
+                        act_out.setdefault("started_at_ms", act_out["started_ms"])
+                    if "expires_at_ms" not in act_out or act_out["expires_at_ms"] is None:
+                        act_out["expires_at_ms"] = now_ms + (30000 if act_out.get("busy") else 10000)
+            else:
+                act_out = {"active": False, "busy": False, "phase": "idle", "phase_label": "Idle"}
+
+            toast_out: dict[str, Any] | None = None
+            if isinstance(self._hud_toast, dict) and now_ms <= int(self._hud_toast.get("expires_at_ms", 0)):
+                toast_out = dict(self._hud_toast)
+            else:
+                self._hud_toast = None
+
+            stage_card_out: dict[str, Any] | None = None
+            if isinstance(self._hud_stage_card, dict) and self._hud_stage_card.get("active"):
+                sc_exp = int(self._hud_stage_card.get("expires_at_ms") or 0)
+                if sc_exp <= 0 or now_ms <= sc_exp:
+                    stage_card_out = dict(self._hud_stage_card)
+                else:
+                    self._hud_stage_card = None
+
+            ripple_out = dict(self.last_ripple) if isinstance(self.last_ripple, dict) else self.last_ripple
+            overlays_out = list(self.live_overlays)
+            spotlight_out = self.live_spotlight
+            expires_out = self.live_expires_at_ms
+            headline_out = self.hud_headline
+            topic_out = getattr(self, "hud_topic", "")
+            summary_out = getattr(self, "hud_summary", "")
+
+        frames_out = (
+            [
                 {
                     "step_num": f["step_num"],
                     "id": f["id"],
@@ -442,14 +698,515 @@ class OmarchyPilot:
                     "agent_color": f.get("agent_color", ""),
                 }
                 for f in self.frames[-50:]
-            ],
+            ]
+            if include_frames
+            else []
+        )
+
+        payload: dict[str, Any] = {
+            "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "run_id": self.run_id,
+            "headline": headline_out,
+            "topic": topic_out,
+            "summary": summary_out,
+            "spotlight": spotlight_out,
+            "expires_at_ms": expires_out,
+            "ripple": ripple_out,
+            "activity": act_out,
+            "monitor": self.remote.monitor,
+            "credential_alerts": self.credential_alerts,
+            "overlays": overlays_out,
+            "frames": frames_out,
         }
+        if toast_out is not None:
+            payload["toast"] = toast_out
+        if stage_card_out is not None:
+            payload["stage_card"] = stage_card_out
+        return payload
+
+    def _push_hud(
+        self,
+        frame_img: Image.Image | None = None,
+        frame_meta: dict[str, Any] | None = None,
+    ):
+        self._ensure_hud_state()
+        if not getattr(self, "show_hud", True) and frame_img is None:
+            return
+        frame_name = None
+        frame_b64 = None
+        if frame_img is not None and frame_meta is not None:
+            buf = io.BytesIO()
+            hud_img = frame_img
+            if self.async_audit:
+                # Compact JPEG thumbnail (~35 KB) avoids starving the SSH RPC pipe during fast sprints
+                frame_name = f"{frame_meta['step_num']:03d}_{frame_meta['id']}.jpg"
+                if hud_img.width > 960:
+                    ratio = 960 / hud_img.width
+                    hud_img = hud_img.resize((960, int(round(hud_img.height * ratio))), Image.Resampling.BILINEAR)
+                hud_img.convert("RGB").save(buf, format="JPEG", quality=80)
+            else:
+                frame_name = f"{frame_meta['step_num']:03d}_{frame_meta['id']}.png"
+                if hud_img.width > 1280:
+                    ratio = 1280 / hud_img.width
+                    hud_img = hud_img.resize((1280, int(round(hud_img.height * ratio))), Image.Resampling.BILINEAR)
+                hud_img.save(buf, format="PNG", compress_level=1)
+            frame_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+            frame_meta["remote_frame_path"] = f"{self.remote.home}/.local/state/omarchy-pilot-hud/frames/{frame_name}"
+
+        hud_payload = self._build_hud_payload(include_frames=True)
         self.remote.call({
             "op": "hud_state",
             "frame_name": frame_name,
             "frame_png_b64": frame_b64,
             "state": hud_payload,
         })
+
+    def _push_hud_fast(self, *, now: bool = False) -> None:
+        """Push HUD state without blocking caller when async_audit=True (coalescing stale updates)."""
+        self._ensure_hud_state()
+        if not getattr(self, "show_hud", True):
+            return
+        q = getattr(self, "_audit_queue", None)
+        is_worker = threading.current_thread() is getattr(self, "_audit_thread", None)
+        if getattr(self, "async_audit", False) and q is not None and not now and not is_worker:
+            with self._hud_lock:
+                if self._hud_push_pending:
+                    return
+                self._hud_push_pending = True
+                q.put("hud")
+            return
+        self._push_hud()
+
+    @staticmethod
+    def _scope_rect_from_clients(clients: list[dict[str, Any]], window_scope: str | None) -> dict[str, int] | None:
+        if not window_scope:
+            return None
+        needle = window_scope.strip().lower()
+        for c in clients:
+            hay = f"{c.get('class', '')} {c.get('title', '')}".lower()
+            if needle in hay:
+                at = c.get("at") or [0, 0]
+                sz = c.get("size") or [0, 0]
+                if sz[0] > 40 and sz[1] > 40:
+                    return {"x": int(at[0]), "y": int(at[1]), "w": int(sz[0]), "h": int(sz[1])}
+        return None
+
+    def set_activity(
+        self,
+        *,
+        phase: str,
+        detail: str = "",
+        phase_label: str | None = None,
+        goal: str | None = None,
+        route: dict[str, Any] | None = None,
+        step_index: int | None = None,
+        step_total: int | None = None,
+        progress: float | None = None,
+        busy: bool | None = None,
+        scope: str | None = None,
+        scope_rect: dict[str, Any] | None = None,
+        latency_ms: int | float | None = None,
+        confidence: float | None = None,
+        breadcrumbs: list[str] | None = None,
+        steps: list[dict[str, Any]] | None = None,
+        metrics: dict[str, Any] | None = None,
+        ttl_ms: int | None = None,
+        now: bool = False,
+        show_pill: bool = True,
+        show_scope_border: bool = True,
+    ) -> dict[str, Any]:
+        """Update live HUD activity capsule with automatic secret sanitization and sticky field merging."""
+        self._ensure_hud_state()
+        now_ms = int(time.time() * 1000)
+        phase_norm = str(phase or "idle").strip().lower() or "idle"
+        is_busy = (phase_norm not in ("idle", "done", "error", "paused")) if busy is None else bool(busy)
+        label = (
+            _sanitize_hud_text(phase_label, max_len=48)
+            if phase_label is not None
+            else _HUD_PHASE_LABELS.get(phase_norm, phase_norm.replace("_", " ").title())
+        )
+        detail_safe = _sanitize_hud_text(detail, max_len=120)
+
+        with self._hud_lock:
+            prev = self._hud_activity if isinstance(self._hud_activity, dict) else None
+            prev_active = bool(prev and prev.get("active") and prev.get("phase") != "idle")
+            if goal is not None:
+                goal_safe = _sanitize_hud_text(goal, max_len=120)
+                new_goal_reset = (not prev_active) or (prev.get("goal", "") != goal_safe)
+            else:
+                goal_safe = prev.get("goal", "") if prev_active else ""
+                new_goal_reset = not prev_active
+
+            started_ms = now_ms if new_goal_reset else int(prev.get("started_ms") or now_ms)
+
+            if scope is not None:
+                scope_safe = _sanitize_hud_text(scope, max_len=48)
+            elif not new_goal_reset and prev:
+                scope_safe = prev.get("scope", "")
+            else:
+                scope_safe = _sanitize_hud_text(getattr(self, "agent_scope", ""), max_len=48)
+
+            if scope_rect is not None:
+                rect_out = {
+                    "x": int(scope_rect.get("x", 0)),
+                    "y": int(scope_rect.get("y", 0)),
+                    "w": int(scope_rect.get("w", 0)),
+                    "h": int(scope_rect.get("h", 0)),
+                }
+            elif not new_goal_reset and prev and isinstance(prev.get("scope_rect"), dict):
+                rect_out = dict(prev["scope_rect"])
+            else:
+                rect_out = None
+
+            if breadcrumbs is not None:
+                crumbs_out = [_sanitize_hud_text(b, max_len=48) for b in breadcrumbs if str(b).strip()][-12:]
+            elif not new_goal_reset and prev and isinstance(prev.get("breadcrumbs"), list):
+                crumbs_out = list(prev["breadcrumbs"])
+            else:
+                crumbs_out = []
+
+            if steps is not None:
+                steps_out = []
+                for idx, s in enumerate(steps[:24], start=1):
+                    if not isinstance(s, dict):
+                        continue
+                    s_copy: dict[str, Any] = {
+                        "id": _sanitize_hud_text(s.get("id") or f"step_{idx}", max_len=32),
+                        "label": _sanitize_hud_text(s.get("label") or s.get("title") or s.get("id") or f"Step {idx}", max_len=64),
+                        "status": str(s.get("status") or "pending"),
+                    }
+                    if s.get("latency_ms") is not None:
+                        s_copy["latency_ms"] = int(round(float(s["latency_ms"])))
+                    steps_out.append(s_copy)
+            elif not new_goal_reset and prev and isinstance(prev.get("steps"), list):
+                steps_out = [dict(s) for s in prev["steps"]]
+            else:
+                steps_out = []
+
+            idx_out = int(step_index) if step_index is not None else (prev.get("step_index") if (not new_goal_reset and prev) else None)
+            total_out = int(step_total) if step_total is not None else (prev.get("step_total") if (not new_goal_reset and prev) else None)
+
+            if progress is not None:
+                prog_out: float | None = round(max(0.0, min(1.0, float(progress))), 4)
+            elif phase_norm == "done":
+                prog_out = 1.0
+            elif idx_out is not None and total_out:
+                prog_out = round(max(0.0, min(1.0, float(idx_out) / max(1, int(total_out)))), 4)
+            elif not new_goal_reset and prev:
+                prog_out = prev.get("progress")
+            else:
+                prog_out = None
+
+            if metrics is not None:
+                metrics_out = {
+                    _sanitize_hud_text(k, max_len=32): (
+                        _sanitize_hud_text(v, max_len=48) if isinstance(v, str) else v
+                    )
+                    for k, v in metrics.items()
+                }
+            elif not new_goal_reset and prev and isinstance(prev.get("metrics"), dict):
+                metrics_out = dict(prev["metrics"])
+            else:
+                metrics_out = {}
+
+            if route is not None and isinstance(route, dict):
+                route_out: dict[str, Any] | None = {
+                    "from": _sanitize_hud_text(route.get("from", ""), max_len=48),
+                    "to": _sanitize_hud_text(route.get("to", ""), max_len=48),
+                    "current": _sanitize_hud_text(route.get("current", ""), max_len=48),
+                }
+                if route.get("budget_s") is not None:
+                    route_out["budget_s"] = round(float(route["budget_s"]), 2)
+            elif not new_goal_reset and prev and isinstance(prev.get("route"), dict):
+                route_out = dict(prev["route"])
+            else:
+                route_out = None
+
+            if ttl_ms is not None:
+                expires_ms = (now_ms + int(ttl_ms)) if int(ttl_ms) > 0 else 0
+            else:
+                expires_ms = now_ms + (30000 if is_busy else 10000)
+
+            act: dict[str, Any] = {
+                "active": True,
+                "busy": is_busy,
+                "phase": phase_norm,
+                "phase_label": label,
+                "detail": detail_safe,
+                "goal": goal_safe,
+                "started_ms": started_ms,
+                "started_at_ms": started_ms,
+                "updated_ms": now_ms,
+                "updated_at_ms": now_ms,
+                "expires_at_ms": expires_ms,
+                "scope": scope_safe,
+                "breadcrumbs": crumbs_out,
+                "steps": steps_out,
+                "metrics": metrics_out,
+                "agent": getattr(self, "agent_name", ""),
+                "agent_color": getattr(self, "agent_color", "#3B82F6"),
+                "show_pill": bool(show_pill),
+                "show_scope_border": bool(show_scope_border),
+            }
+            if idx_out is not None:
+                act["step_index"] = idx_out
+            if total_out is not None:
+                act["step_total"] = total_out
+            if prog_out is not None:
+                act["progress"] = prog_out
+            if route_out is not None:
+                act["route"] = route_out
+            if rect_out is not None:
+                act["scope_rect"] = rect_out
+            if latency_ms is not None:
+                act["latency_ms"] = int(round(float(latency_ms)))
+            if confidence is not None:
+                act["confidence"] = round(float(confidence), 3)
+
+            self._hud_activity = act
+            if goal_safe:
+                self.hud_topic = goal_safe
+            if detail_safe:
+                self.hud_summary = detail_safe
+
+        self._push_hud_fast(now=now)
+        return dict(act)
+
+    def clear_activity(self, *, now: bool = True, clear_stage_card: bool = True) -> None:
+        """Clear active HUD activity capsule, any active toast, and optionally any stage card."""
+        self._ensure_hud_state()
+        now_ms = int(time.time() * 1000)
+        with self._hud_lock:
+            self._hud_activity = {
+                "active": False,
+                "busy": False,
+                "phase": "idle",
+                "phase_label": _HUD_PHASE_LABELS["idle"],
+                "updated_ms": now_ms,
+            }
+            self._hud_toast = None
+            if clear_stage_card:
+                self._hud_stage_card = None
+        self._push_hud_fast(now=now)
+
+    def show_stage_message(
+        self,
+        title: str,
+        body: str = "",
+        *,
+        route_from: str = "",
+        route_to: str = "",
+        budget_s: float | None = None,
+        badge: str = "",
+        countdown: str = "",
+        position: str = "center",
+        color: str = "#7dcfff",
+        dim_background: bool = False,
+        ttl_ms: int = 8000,
+        now: bool = True,
+    ) -> dict[str, Any]:
+        """Show a large, boxless floating narration card on the Quickshell stage (no empty midair box)."""
+        self._ensure_hud_state()
+        now_ms = int(time.time() * 1000)
+        card: dict[str, Any] = {
+            "active": True,
+            "title": _sanitize_hud_text(title, max_len=120),
+            "body": _sanitize_hud_text(body, max_len=280),
+            "route_from": _sanitize_hud_text(route_from, max_len=48),
+            "route_to": _sanitize_hud_text(route_to, max_len=48),
+            "badge": _sanitize_hud_text(badge, max_len=40),
+            "countdown": _sanitize_hud_text(countdown, max_len=24),
+            "position": "top" if str(position).lower() == "top" else "center",
+            "color": str(color or "#7dcfff"),
+            "dim_background": bool(dim_background),
+            "updated_ms": now_ms,
+            "expires_at_ms": (now_ms + max(250, int(ttl_ms))) if int(ttl_ms) > 0 else 0,
+        }
+        if budget_s is not None:
+            card["budget_s"] = round(float(budget_s), 2)
+        with self._hud_lock:
+            self._hud_stage_card = card
+        self._push_hud_fast(now=now)
+        return dict(card)
+
+    def clear_stage_message(self, *, now: bool = True) -> None:
+        """Dismiss any floating boxless stage narration card cleanly."""
+        self._ensure_hud_state()
+        with self._hud_lock:
+            self._hud_stage_card = None
+        self._push_hud_fast(now=now)
+
+    def _mask_hud_overlay_for_box(
+        self,
+        img: Image.Image,
+        *,
+        active_capsule: bool | None = None,
+    ) -> tuple[Image.Image, tuple[int, int, int, int] | None]:
+        """
+        Mask the bottom-center HUD capsule/toast zone before visual box grounding so `jev`
+        cannot click through our own click-through Quickshell status pill/toast.
+        """
+        self._ensure_hud_state()
+        if active_capsule is None:
+            if not getattr(self, "show_hud", True):
+                return img, None
+            with self._hud_lock:
+                act_live = bool(isinstance(self._hud_activity, dict) and self._hud_activity.get("active"))
+                toast_live = isinstance(self._hud_toast, dict)
+            active_capsule = act_live or toast_live
+        if not active_capsule:
+            return img, None
+
+        w, h = img.size
+        if w < 300 or h < 240:
+            return img, None
+        x0 = int(round(w * 0.20))
+        x1 = int(round(w * 0.80))
+        y0 = max(0, h - max(135, int(round(h * 0.16))))
+        y1 = h
+        masked = img.copy()
+        ImageDraw.Draw(masked).rectangle([x0, y0, x1, y1], fill=(20, 24, 34))
+        return masked, (x0, y0, x1, y1)
+
+    def dismiss_page_banner(
+        self,
+        img: Image.Image,
+        *,
+        window_scope: str | None = None,
+        clients: list[dict[str, Any]] | None = None,
+        phys_offset: tuple[int, int] = (0, 0),
+        phys_size: tuple[int, int] | None = None,
+        ocr_text: str = "",
+        force_check: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Zero-LLM banner auto-dismisser: when fundraising, cookie, or ad banners take over the
+        top viewport, locate its close button (`✕`) with `jev` and click it cleanly.
+        """
+        hit = detect_banner_in_text(ocr_text)
+        if not force_check and not hit:
+            return {"dismissed": False, "reason": "no_banner_detected"}
+
+        w, h = img.size
+        top_h = max(120, int(round(h * 0.62)))
+        top_crop = img.crop((0, 0, w, top_h))
+        box = self.backend.locate_box(
+            top_crop,
+            "the X close button at the top right corner of the donation or advertising banner",
+            0.36,
+        )
+        self.total_cost_usd += box.cost_usd
+        if not box.found:
+            return {"dismissed": False, "reason": "close_button_not_found", "banner_hit": hit, "box_ms": round(box.latency_ms, 1)}
+
+        lcx, lcy = box.center_px(top_crop.width, top_crop.height)
+        # Never click inside Chromium's top tab/window close strip (~top 7% of window)
+        min_safe_y = max(44, int(round(h * 0.07)))
+        if lcy < min_safe_y or lcy > top_h:
+            return {"dismissed": False, "reason": "outside_safe_banner_band", "banner_hit": hit, "box_ms": round(box.latency_ms, 1)}
+
+        pw, ph = phys_size or (w, h)
+        sx = pw / max(1, w)
+        sy = ph / max(1, h)
+        cx = int(round(lcx * sx)) + int(phys_offset[0])
+        cy = int(round(lcy * sy)) + int(phys_offset[1])
+
+        self.emit_click_ripple(
+            cx,
+            cy,
+            label="Close banner",
+            color="#f59e0b",
+            meta={"label": "Dismiss banner ✕", "confidence": round(box.confidence, 3), "latency_ms": round(box.latency_ms, 1), "kind": "banner"},
+            now=False,
+        )
+        self.emit_action_toast("Cleared banner", "Closed top donation/ad banner", kind="info", icon="✕", ttl_ms=2000, now=False)
+        self.act(
+            [{"do": "click", "x": cx, "y": cy, "double": False}],
+            window_scope=window_scope,
+            clients=clients,
+            park=False,
+        )
+        return {
+            "dismissed": True,
+            "banner_hit": hit,
+            "center_px": [cx, cy],
+            "confidence": round(box.confidence, 3),
+            "box_ms": round(box.latency_ms, 1),
+        }
+
+    def ensure_clean_browser_extension(self) -> str | None:
+        """
+        Install the local pure-CSS MV3 Clean Stage extension on the remote host once per session
+        so Chromium hides fundraising/cookie banners before first paint. Returns remote extension path.
+        """
+        cached = getattr(self, "_clean_ext_dir", None)
+        if isinstance(cached, str) and cached:
+            return cached
+        ext_src = PKG_DIR / "browser_assets" / "clean_stage_ext"
+        manifest_file = ext_src / "manifest.json"
+        css_file = ext_src / "clean.css"
+        if not manifest_file.is_file() or not css_file.is_file():
+            return None
+        try:
+            remote_dir = f"{self.remote.home}/.local/state/omarchy-pilot-hud/clean_stage_ext"
+            self.remote.call({
+                "op": "write_file",
+                "path": f"{remote_dir}/manifest.json",
+                "content": manifest_file.read_text(encoding="utf-8"),
+            })
+            self.remote.call({
+                "op": "write_file",
+                "path": f"{remote_dir}/clean.css",
+                "content": css_file.read_text(encoding="utf-8"),
+            })
+            self._clean_ext_dir = remote_dir
+            return remote_dir
+        except Exception:
+            return None
+
+    def emit_action_toast(
+        self,
+        title: str,
+        detail: str = "",
+        *,
+        kind: str = "info",
+        icon: str = "",
+        color: str | None = None,
+        ttl_ms: int = 2200,
+        secret: bool = False,
+        now: bool = False,
+    ) -> dict[str, Any]:
+        """Emit an ephemeral, secret-sanitized action toast to the HUD."""
+        self._ensure_hud_state()
+        now_ms = int(time.time() * 1000)
+        kind_norm = str(kind or "info").strip().lower() or "info"
+        default_colors = {
+            "info": "#3B82F6",
+            "click": "#3B82F6",
+            "type": "#8B5CF6",
+            "key": "#06B6D4",
+            "scroll": "#64748B",
+            "success": "#10B981",
+            "warn": "#F59E0B",
+            "warning": "#F59E0B",
+            "error": "#EF4444",
+            "secret": "#F59E0B",
+        }
+        toast: dict[str, Any] = {
+            "id": uuid.uuid4().hex[:8],
+            "ts": str(time.time_ns()),
+            "created_ms": now_ms,
+            "expires_at_ms": now_ms + max(100, int(ttl_ms)),
+            "title": _sanitize_hud_text(title, secret=False, max_len=64),
+            "detail": _sanitize_hud_text(detail, secret=secret, max_len=96),
+            "kind": kind_norm,
+            "icon": str(icon or "")[:8],
+            "color": color or default_colors.get(kind_norm, "#3B82F6"),
+        }
+        with self._hud_lock:
+            self._hud_toast = toast
+        self._push_hud_fast(now=now)
+        return dict(toast)
 
     def _resolve_window_region(
         self,
@@ -483,16 +1240,23 @@ class OmarchyPilot:
         clients: list[dict[str, Any]],
         region_logical: list[int] | None,
         window_scope: str | None = None,
+        probe_phrases: list[str] | None = None,
     ) -> tuple[Image.Image, LocalPreRedactResult]:
         scale = float(self.remote.monitor.get("scale", 1.0)) or 1.0
         reg_off = (region_logical[0], region_logical[1]) if region_logical else (0, 0)
-        scrubbed, pre_res = self.local_redactor.scrub_before_upload(
-            raw_img,
+        scrub_kw: dict[str, Any] = dict(
             clients=clients,
             region_offset=reg_off,
             scale=scale,
             cache_key=(window_scope or "").strip().lower() or "<screen>",
         )
+        if probe_phrases:
+            scrub_kw["probe_phrases"] = probe_phrases
+        try:
+            scrubbed, pre_res = self.local_redactor.scrub_before_upload(raw_img, **scrub_kw)
+        except TypeError:
+            scrub_kw.pop("probe_phrases", None)
+            scrubbed, pre_res = self.local_redactor.scrub_before_upload(raw_img, **scrub_kw)
         if pre_res.prevented:
             self.pre_redacted_count += 1
             self._emit_vlog(
@@ -523,21 +1287,47 @@ class OmarchyPilot:
         *,
         window_scope: str | None = None,
         workspace: int | None = None,
+        update_hud: bool = True,
     ) -> tuple[Image.Image, Image.Image, CredentialAudit, float, list[dict]]:
         """
         Capture screen (optionally scoped to one window/workspace):
           1. Runs LocalPreUploadRedactor (Indra OCR + password-manager mask) BEFORE any upload!
           2. Runs cloud CredentialGuard (`liquid/d1.3-ultra`) on the pre-scrubbed image as safety net.
         """
+        self._ensure_hud_state()
+        emit_async_hud = bool(
+            update_hud
+            and getattr(self, "async_audit", False)
+            and getattr(self, "_audit_queue", None) is not None
+            and getattr(self, "show_hud", True)
+        )
+        nested = getattr(self, "_action_depth", 0) > 0 or bool(
+            isinstance(self._hud_activity, dict) and self._hud_activity.get("goal")
+        )
+        if emit_async_hud:
+            self.set_activity(phase="capturing", detail=f"Capturing {step_id}", scope=window_scope)
+
         if workspace is not None:
             self.remote.call({"op": "workspace", "id": int(workspace)})
             time.sleep(0.15)
         info = self.remote.call({"op": "info"})
         if info.get("paused"):
             raise PilotPaused(f"The desktop on {self.host} is paused; no screenshot taken.")
+        if info.get("locked"):
+            raise DesktopLocked(f"The desktop on {self.host} is locked; no screenshot taken.")
         clients = info.get("clients", [])
         region_logical, _ = self._resolve_window_region(clients, window_scope)
-        raw_img, cap_ms = self.remote.screenshot(region=region_logical)
+        scope_rect = self._scope_rect_from_clients(clients, window_scope)
+        raw_img, cap_ms = self.remote.screenshot(
+            region=region_logical, fmt=self.capture_format, quality=self.capture_quality
+        )
+        if emit_async_hud:
+            self.set_activity(
+                phase="redacting",
+                detail="Local OCR + CredentialGuard",
+                scope=window_scope,
+                scope_rect=scope_rect,
+            )
         scrubbed_img, _pre_res = self._pre_scrub(
             raw_img, step_id=step_id, clients=clients, region_logical=region_logical, window_scope=window_scope
         )
@@ -562,6 +1352,15 @@ class OmarchyPilot:
                 },
             )
             self._emit_vlog(vlog_rec)
+        if emit_async_hud and not nested:
+            self.set_activity(
+                phase="done",
+                detail=f"Captured in {cap_ms:.0f}ms",
+                scope=window_scope,
+                scope_rect=scope_rect,
+                latency_ms=int(round(cap_ms)),
+                ttl_ms=5000,
+            )
         return scrubbed_img, safe_img, audit, cap_ms, clients
 
     def record_frame(
@@ -578,10 +1377,23 @@ class OmarchyPilot:
         models: str = "",
         extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        self._ensure_hud_state()
+        extra_out = dict(extra or {})
+        with self._hud_lock:
+            act = self._hud_activity if isinstance(self._hud_activity, dict) else None
+            if act and act.get("active"):
+                extra_out.setdefault("phase", act.get("phase", ""))
+                if act.get("goal"):
+                    extra_out.setdefault("goal", act["goal"])
+                if act.get("breadcrumbs"):
+                    extra_out.setdefault("breadcrumbs", list(act["breadcrumbs"]))
+                if act.get("confidence") is not None:
+                    extra_out.setdefault("confidence", act["confidence"])
+
         step_num = len(self.frames) + 1
         annotated = draw_annotations_on_image(safe_img, boxes or [], banner=banner)
         local_path = self.out_dir / f"{step_num:03d}_{step_id}.png"
-        annotated.save(local_path)
+        annotated.save(local_path, compress_level=1)
 
         entry: dict[str, Any] = {
             "step_num": step_num,
@@ -596,7 +1408,7 @@ class OmarchyPilot:
             "models": models,
             "agent": self.agent_name,
             "agent_color": self.agent_color,
-            "extra": extra or {},
+            "extra": extra_out,
         }
         self.frames.append(entry)
         self._push_hud(frame_img=annotated, frame_meta=entry)
@@ -610,7 +1422,7 @@ class OmarchyPilot:
                 severity="warning" if audit.flagged else "info",
                 message=f"[{title}] {summary}",
                 audit=audit,
-                extra={"latency_ms": round(latency_ms, 1), "models": models, **(extra or {})},
+                extra={"latency_ms": round(latency_ms, 1), "models": models, **extra_out},
             )
         )
         entry["victorialogs"] = vlog_res
@@ -646,16 +1458,42 @@ class OmarchyPilot:
         self.live_expires_at_ms = 0
         self._push_hud()
 
-    def emit_click_ripple(self, x: int, y: int, label: str = "", color: str = "#3B82F6"):
+    def emit_click_ripple(
+        self,
+        x: int,
+        y: int,
+        label: str = "",
+        color: str = "#3B82F6",
+        *,
+        meta: dict[str, Any] | None = None,
+        now: bool = False,
+    ):
         """Show a brief self-fading 420ms click ripple on the live desktop without leaving sticky boxes."""
-        self.last_ripple = {
+        self._ensure_hud_state()
+        ripple: dict[str, Any] = {
             "x": int(x),
             "y": int(y),
-            "label": label[:40],
+            "label": _sanitize_hud_text(label, max_len=40),
             "color": color,
             "ts": str(time.time_ns()),
         }
-        self._push_hud()
+        if isinstance(meta, dict) and meta:
+            clean_meta: dict[str, Any] = {}
+            for k, v in meta.items():
+                ks = _sanitize_hud_text(k, max_len=32)
+                if not ks:
+                    continue
+                if isinstance(v, str):
+                    clean_meta[ks] = _sanitize_hud_text(v, max_len=64)
+                elif isinstance(v, (bool, int, float)) or v is None:
+                    clean_meta[ks] = v
+                else:
+                    clean_meta[ks] = _sanitize_hud_text(v, max_len=64)
+            if clean_meta:
+                ripple["meta"] = clean_meta
+        with self._hud_lock:
+            self.last_ripple = ripple
+        self._push_hud_fast(now=now)
 
     def _capture_and_locate_parallel(
         self,
@@ -681,16 +1519,22 @@ class OmarchyPilot:
             raise PilotPaused(f"The desktop on {self.host} is paused; no screenshot taken.")
         clients = info.get("clients", [])
         region_logical, phys_offset = self._resolve_window_region(clients, window_scope)
-        raw_img, cap_ms = self.remote.screenshot(region=region_logical)
+        raw_img, cap_ms = self.remote.screenshot(
+            region=region_logical, fmt=self.capture_format, quality=self.capture_quality
+        )
         scrubbed_img, pre_res = self._pre_scrub(
             raw_img, step_id=step_id, clients=clients, region_logical=region_logical, window_scope=window_scope
         )
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            f_guard = pool.submit(self.guard.inspect_and_redact, scrubbed_img, clients if not window_scope else [])
-            f_box = pool.submit(self.backend.locate_box, scrubbed_img, target, box_cutoff)
-            safe_img, audit = f_guard.result()
-            box = f_box.result()
+        box_img, mask_rect = self._mask_hud_overlay_for_box(scrubbed_img)
+        f_guard = self._guard_pool.submit(self.guard.inspect_and_redact, scrubbed_img, clients if not window_scope else [])
+        f_box = self._guard_pool.submit(self.backend.locate_box, box_img, target, box_cutoff)
+        safe_img, audit = f_guard.result()
+        box = f_box.result()
+        if mask_rect is not None and box.found:
+            bcx, bcy = box.center_px(box_img.width, box_img.height)
+            if mask_rect[0] <= bcx <= mask_rect[2] and mask_rect[1] <= bcy <= mask_rect[3]:
+                box.found = False
 
         self.total_cost_usd += audit.cost_usd + box.cost_usd
         if audit.flagged:
@@ -714,6 +1558,330 @@ class OmarchyPilot:
                 )
             )
         return scrubbed_img, safe_img, audit, box, pre_res, cap_ms, phys_offset, clients
+
+    def wait_window_title_change(
+        self,
+        window_scope: str | None,
+        prev_title: str,
+        *,
+        timeout_s: float = 4.0,
+        poll_ms: float = 20.0,
+        settle_ms: float = 0.0,
+        ignore_substrings: list[str] | None = None,
+        require_substrings: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Fast local-socket Hyprland title change wait (avoids hardcoded post-click sleeps)."""
+        return self.remote.call({
+            "op": "wait_title",
+            "window_scope": window_scope,
+            "prev_title": prev_title,
+            "timeout_s": float(timeout_s),
+            "poll_ms": float(poll_ms),
+            "settle_ms": float(settle_ms),
+            "ignore_substrings": ignore_substrings or [],
+            "require_substrings": require_substrings or [],
+        })
+
+    def capture_for_pipeline(
+        self,
+        step_id: str,
+        *,
+        window_scope: str | None = None,
+        workspace: int | None = None,
+        probe_phrases: list[str] | None = None,
+        use_capture_scoped: bool = True,
+    ) -> dict[str, Any]:
+        """
+        Capture + local pre-redaction + start cloud CredentialGuard asynchronously.
+        Uses single-RPC `capture_scoped` (eliminating a separate `info` SSH round-trip) and
+        passes clean `<=1280px` JPEG bytes straight through without PIL re-encoding.
+        """
+        t_cap0 = time.perf_counter()
+        if workspace is not None:
+            self.remote.call({"op": "workspace", "id": int(workspace)})
+            time.sleep(0.15)
+
+        preencoded_data_url: str | None = None
+        clients: list[dict[str, Any]] = []
+        region_logical: list[int] | None = None
+        phys_offset = (0, 0)
+        phys_size = (int(self.remote.monitor["width"]), int(self.remote.monitor["height"]))
+
+        t_ss0 = time.perf_counter()
+        used_scoped = False
+        if use_capture_scoped:
+            try:
+                r = self.remote.call({
+                    "op": "capture_scoped",
+                    "window_scope": window_scope,
+                    "format": self.capture_format,
+                    "quality": self.capture_quality,
+                    "scale": self.capture_scale,
+                })
+                if r.get("img_b64"):
+                    b64_img = r["img_b64"]
+                    raw_bytes = base64.b64decode(b64_img)
+                    raw_img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+                    remote_cap_ms = float(r.get("ms", 0.0))
+                    clients = r.get("clients") or []
+                    region_logical = r.get("region")
+                    po = r.get("phys_offset") or [0, 0]
+                    ps = r.get("phys_size") or list(phys_size)
+                    phys_offset = (int(po[0]), int(po[1]))
+                    phys_size = (int(ps[0]), int(ps[1]))
+                    if (r.get("format") == "jpeg") and raw_img.width <= 1280:
+                        preencoded_data_url = f"data:image/jpeg;base64,{b64_img}"
+                    used_scoped = True
+            except (PilotPaused, DesktopLocked):
+                raise
+            except Exception:
+                used_scoped = False
+
+        if not used_scoped:
+            info = self.remote.call({"op": "info"})
+            if info.get("paused"):
+                raise PilotPaused(f"The desktop on {self.host} is paused; no screenshot taken.")
+            clients = info.get("clients", [])
+            region_logical, phys_offset = self._resolve_window_region(clients, window_scope)
+            t_ss0 = time.perf_counter()
+            raw_img, remote_cap_ms = self.remote.screenshot(
+                region=region_logical,
+                fmt=self.capture_format,
+                quality=self.capture_quality,
+                scale=self.capture_scale,
+            )
+            mon_scale = float(self.remote.monitor.get("scale", 1.0)) or 1.0
+            if region_logical:
+                phys_size = (int(round(region_logical[2] * mon_scale)), int(round(region_logical[3] * mon_scale)))
+        ss_wall_ms = (time.perf_counter() - t_ss0) * 1000.0
+
+        scrubbed_img, pre_res = self._pre_scrub(
+            raw_img,
+            step_id=step_id,
+            clients=clients,
+            region_logical=region_logical,
+            window_scope=window_scope,
+            probe_phrases=probe_phrases,
+        )
+        # SECURITY INVARIANT: never reuse raw JPEG bytes if local redaction masked any pixels!
+        if pre_res.prevented:
+            preencoded_data_url = None
+
+        guard_future: Future = self._guard_pool.submit(
+            self.guard.inspect_and_redact,
+            scrubbed_img,
+            clients if not window_scope else [],
+            preencoded_data_url=preencoded_data_url,
+        )
+        return {
+            "step_id": step_id,
+            "window_scope": window_scope,
+            "clients": clients,
+            "region_logical": region_logical,
+            "phys_offset": phys_offset,
+            "phys_size": phys_size,
+            "scrubbed_img": scrubbed_img,
+            "preencoded_data_url": preencoded_data_url,
+            "pre_res": pre_res,
+            "remote_cap_ms": remote_cap_ms,
+            "screenshot_wall_ms": round(ss_wall_ms, 1),
+            "capture_total_ms": round((time.perf_counter() - t_cap0) * 1000.0, 1),
+            "guard_future": guard_future,
+            "_guard_resolved": None,
+        }
+
+    def resolve_captured_guard(self, captured: dict[str, Any]) -> tuple[Image.Image, CredentialAudit]:
+        """Resolve and account for a pipelined frame's CredentialGuard future (idempotent)."""
+        if captured.get("_guard_resolved") is not None:
+            return captured["_guard_resolved"]
+        safe_img, audit = captured["guard_future"].result()
+        captured["_guard_resolved"] = (safe_img, audit)
+        self.total_cost_usd += audit.cost_usd
+        if audit.flagged:
+            self.credential_alerts += 1
+            self._emit_vlog(
+                build_vlog_event(
+                    host=self.host,
+                    run_id=self.run_id,
+                    step_id=captured["step_id"],
+                    event="credential_exposure_detected",
+                    severity="critical",
+                    message=(
+                        "CREDENTIAL DETECTED ON SCREEN — REDACTED FROM SAVED SCREENSHOTS — "
+                        "ROTATE CREDENTIAL IMMEDIATELY (raw frame was sent to OpenRouter)"
+                    ),
+                    audit=audit,
+                    extra={
+                        "open_windows": [f"{c.get('class')}:{c.get('title')}" for c in captured["clients"]],
+                        "redacted_boxes_px": audit.redacted_boxes_px,
+                    },
+                )
+            )
+        return safe_img, audit
+
+    def click_on_captured_frame(
+        self,
+        captured: dict[str, Any],
+        target: str,
+        *,
+        step_id: str | None = None,
+        title: str | None = None,
+        note: str = "",
+        double: bool = False,
+        type_text: str | None = None,
+        submit: bool = False,
+        box_cutoff: float = 0.55,
+        annotate: bool = False,
+        ttl_seconds: float = 0.0,
+        record_audit_frame: bool = True,
+        emit_ripple: bool = True,
+        park: bool | None = None,
+        wait_for_guard_before_click: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Run visual `box` localization + click directly on an already-captured & pre-scrubbed frame.
+        When `async_audit=True` and `wait_for_guard_before_click=False`, the click executes as soon
+        as `box` returns while CredentialGuard finishes and gates the async audit frame save/HUD push.
+        """
+        t0 = time.perf_counter()
+        sid = step_id or captured["step_id"]
+        scrubbed_img: Image.Image = captured["scrubbed_img"]
+        pre_res: LocalPreRedactResult = captured["pre_res"]
+        ox, oy = captured["phys_offset"]
+        clients = captured["clients"]
+        window_scope = captured["window_scope"]
+
+        box_img, mask_rect = self._mask_hud_overlay_for_box(scrubbed_img)
+        box = self.backend.locate_box(box_img, target, box_cutoff)
+        self.total_cost_usd += box.cost_usd
+        if mask_rect is not None and box.found:
+            bcx, bcy = box.center_px(box_img.width, box_img.height)
+            if mask_rect[0] <= bcx <= mask_rect[2] and mask_rect[1] <= bcy <= mask_rect[3]:
+                box.found = False
+
+        lx0, ly0, lx1, ly1 = box.rect_px(scrubbed_img.width, scrubbed_img.height)
+        pw, ph = captured.get("phys_size") or (scrubbed_img.width, scrubbed_img.height)
+        px0, py0, px1, py1 = box.rect_px(pw, ph)
+        pcx, pcy = box.center_px(pw, ph)
+        x0, y0, x1, y1 = px0 + ox, py0 + oy, px1 + ox, py1 + oy
+        cx, cy = pcx + ox, pcy + oy
+
+        act_res: dict[str, Any] = {}
+        act_t0 = time.perf_counter()
+        if wait_for_guard_before_click or not self.async_audit:
+            safe_img, audit = self.resolve_captured_guard(captured)
+        else:
+            safe_img, audit = None, None
+
+        if box.found:
+            if annotate:
+                src_lum = safe_img if safe_img is not None else scrubbed_img
+                overlays = [{
+                    "id": sid,
+                    "x0": x0, "y0": y0, "x1": x1, "y1": y1,
+                    "title": title or sid,
+                    "explanation": note or target,
+                    "color": "#10B981",
+                    "box_is_dark": _box_mean_luminance(src_lum, lx0, ly0, lx1, ly1) < 110,
+                    "show_crosshair": True,
+                }]
+                self.set_live_overlays(
+                    overlays,
+                    headline=f"Clicking: {title or target[:48]}",
+                    spotlight=False,
+                    ttl_seconds=ttl_seconds,
+                )
+            elif emit_ripple:
+                ripple_meta = {
+                    "label": _sanitize_hud_text(title or sid, max_len=40),
+                    "confidence": round(box.confidence, 3),
+                    "latency_ms": round(box.latency_ms, 1),
+                    "double": bool(double),
+                    "submit": bool(submit),
+                    "kind": "double_click" if double else "click",
+                }
+                self.emit_click_ripple(cx, cy, label=title or sid, color="#3B82F6", meta=ripple_meta)
+
+            burst: list[dict[str, Any]] = [{"do": "click", "x": cx, "y": cy, "double": double}]
+            if type_text:
+                burst[0]["after_s"] = 0.10
+                burst.append({"do": "type", "text": type_text})
+                if submit:
+                    burst[-1]["after_s"] = 0.08
+                    burst.append({"do": "key", "key": "Return"})
+                if emit_ripple:
+                    self.emit_action_toast(
+                        "Typing input",
+                        _summarize_typed_input(type_text, submit=submit),
+                        kind="type",
+                        icon="⌨",
+                    )
+            act_res = self.act(burst, window_scope=window_scope, clients=clients, park=park)
+        act_wall_ms = (time.perf_counter() - act_t0) * 1000.0
+        wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+
+        saved_boxes = [{
+            "id": sid, "x0": lx0, "y0": ly0, "x1": lx1, "y1": ly1,
+            "title": title or sid, "explanation": "", "color": "#10B981", "show_crosshair": True,
+        }] if box.found else []
+
+        def _finalize_audit():
+            s_img, aud = self.resolve_captured_guard(captured)
+            return self.record_frame(
+                step_id=sid,
+                title=title or f"Click: {target[:42]}",
+                summary=note or f"Localized ({cx},{cy}) conf={box.confidence:.2f} in {box.latency_ms:.0f}ms (pre-ocr {pre_res.latency_ms:.0f}ms, click {wall_ms:.0f}ms)",
+                safe_img=s_img,
+                audit=aud,
+                boxes=saved_boxes,
+                banner=f"{sid}: ({cx},{cy}) conf={box.confidence:.2f} {box.latency_ms:.0f}ms [{box.model}]",
+                latency_ms=wall_ms,
+                models=f"{box.model} + {aud.check_model} + {pre_res.engine}",
+                extra={
+                    "found": box.found,
+                    "center_px": [cx, cy],
+                    "confidence": round(box.confidence, 3),
+                    "box_ms": round(box.latency_ms, 1),
+                    "pre_redact": pre_res.to_dict(),
+                    "window_scope": window_scope,
+                    "capture_ms": captured["remote_cap_ms"],
+                    "act_ms": act_res.get("ms"),
+                    "parked": act_res.get("parked"),
+                    "wall_ms": wall_ms,
+                },
+            )
+
+        if record_audit_frame:
+            if self.async_audit and self._audit_queue is not None:
+                self._audit_queue.put((_finalize_audit, (), {}))
+            else:
+                return _finalize_audit()
+
+        return {
+            "id": sid,
+            "found": box.found,
+            "center_px": [cx, cy],
+            "box_rect_px": [x0, y0, x1, y1],
+            "confidence": round(box.confidence, 3),
+            "box_ms": round(box.latency_ms, 1),
+            "box_model": box.model,
+            "box_cost_usd": box.cost_usd,
+            "pre_redact": pre_res.to_dict(),
+            "act_ms": round(act_wall_ms, 1),
+            "remote_act_ms": act_res.get("ms"),
+            "parked": act_res.get("parked"),
+            "wall_ms": wall_ms,
+            "extra": {
+                "found": box.found,
+                "center_px": [cx, cy],
+                "confidence": round(box.confidence, 3),
+                "box_ms": round(box.latency_ms, 1),
+                "pre_redact": pre_res.to_dict(),
+                "capture_ms": captured["remote_cap_ms"],
+                "act_ms": act_res.get("ms"),
+                "wall_ms": wall_ms,
+            },
+        }
 
     def locate_and_click(
         self,
@@ -777,77 +1945,114 @@ class OmarchyPilot:
         workspace: int | None,
         record_audit_frame: bool,
     ) -> dict[str, Any]:
-        raw_img, safe_img, audit, box, pre_res, cap_ms, (ox, oy), clients = self._capture_and_locate_parallel(
-            step_id, target, box_cutoff, window_scope=window_scope, workspace=workspace
+        self._ensure_hud_state()
+        self._action_depth += 1
+        emit_async_hud = bool(
+            getattr(self, "async_audit", False)
+            and getattr(self, "_audit_queue", None) is not None
+            and getattr(self, "show_hud", True)
         )
-        lx0, ly0, lx1, ly1 = box.rect_px(raw_img.width, raw_img.height)
-        lcx, lcy = box.center_px(raw_img.width, raw_img.height)
-        # Map scoped-window coordinates back to full-screen physical pixels
-        x0, y0, x1, y1 = lx0 + ox, ly0 + oy, lx1 + ox, ly1 + oy
-        cx, cy = lcx + ox, lcy + oy
-
-        overlays = []
-        act_res: dict[str, Any] = {}
-        if box.found:
-            if annotate:
-                overlays = [{
-                    "id": step_id,
-                    "x0": x0, "y0": y0, "x1": x1, "y1": y1,
-                    "title": title or step_id,
-                    "explanation": note or target,
-                    "color": "#10B981",
-                    "box_is_dark": _box_mean_luminance(safe_img, lx0, ly0, lx1, ly1) < 110,
-                    "show_crosshair": True,
-                }]
-                self.set_live_overlays(
-                    overlays,
-                    headline=f"Clicking: {title or target[:48]}",
-                    spotlight=False,
-                    ttl_seconds=ttl_seconds,
+        in_outer = self._action_depth > 1
+        try:
+            if emit_async_hud:
+                self.set_activity(
+                    phase="locating",
+                    detail=_sanitize_hud_text(target, max_len=72),
+                    scope=window_scope,
                 )
-            else:
-                self.emit_click_ripple(cx, cy, label=title or step_id, color="#3B82F6")
+            raw_img, safe_img, audit, box, pre_res, cap_ms, (ox, oy), clients = self._capture_and_locate_parallel(
+                step_id, target, box_cutoff, window_scope=window_scope, workspace=workspace
+            )
+            scope_rect = self._scope_rect_from_clients(clients, window_scope)
+            lx0, ly0, lx1, ly1 = box.rect_px(raw_img.width, raw_img.height)
+            lcx, lcy = box.center_px(raw_img.width, raw_img.height)
+            # Map scoped-window coordinates back to full-screen physical pixels
+            x0, y0, x1, y1 = lx0 + ox, ly0 + oy, lx1 + ox, ly1 + oy
+            cx, cy = lcx + ox, lcy + oy
 
-            burst: list[dict[str, Any]] = [{"do": "click", "x": cx, "y": cy, "double": double}]
-            if type_text:
-                burst[0]["after_s"] = 0.10
-                burst.append({"do": "type", "text": type_text})
-                if submit:
-                    burst[-1]["after_s"] = 0.08
-                    burst.append({"do": "key", "key": "Return"})
-            act_res = self.act(burst, window_scope=window_scope, clients=clients)
+            overlays = []
+            act_res: dict[str, Any] = {}
+            action_kind = "double_click" if double else "click"
+            if box.found:
+                if emit_async_hud:
+                    self.set_activity(
+                        phase="clicking",
+                        detail=_sanitize_hud_text(title or target, max_len=72),
+                        scope=window_scope,
+                        scope_rect=scope_rect,
+                        confidence=round(box.confidence, 3),
+                        latency_ms=int(round(box.latency_ms)),
+                    )
+                if annotate:
+                    overlays = [{
+                        "id": step_id,
+                        "x0": x0, "y0": y0, "x1": x1, "y1": y1,
+                        "title": title or step_id,
+                        "explanation": note or target,
+                        "color": "#10B981",
+                        "box_is_dark": _box_mean_luminance(safe_img, lx0, ly0, lx1, ly1) < 110,
+                        "show_crosshair": True,
+                    }]
+                    self.set_live_overlays(
+                        overlays,
+                        headline=f"Clicking: {title or target[:48]}",
+                        spotlight=False,
+                        ttl_seconds=ttl_seconds,
+                    )
+                else:
+                    ripple_meta = {
+                        "label": _sanitize_hud_text(title or step_id, max_len=40),
+                        "confidence": round(box.confidence, 3),
+                        "latency_ms": round(box.latency_ms, 1),
+                        "double": bool(double),
+                        "submit": bool(submit),
+                        "kind": action_kind,
+                    }
+                    self.emit_click_ripple(cx, cy, label=title or step_id, color="#3B82F6", meta=ripple_meta)
 
-        wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-        if not record_audit_frame:
-            return {
-                "id": step_id,
-                "found": box.found,
-                "center_px": [cx, cy],
-                "confidence": round(box.confidence, 3),
-                "box_ms": round(box.latency_ms, 1),
-                "pre_redact": pre_res.to_dict(),
-                "wall_ms": wall_ms,
-                "paused_s": round(paused_s, 1),
-                "parked": act_res.get("parked"),
-                "credential_audit": audit.to_dict(),
-            }
+                burst: list[dict[str, Any]] = [{"do": "click", "x": cx, "y": cy, "double": double}]
+                if type_text:
+                    burst[0]["after_s"] = 0.10
+                    burst.append({"do": "type", "text": type_text})
+                    if submit:
+                        burst[-1]["after_s"] = 0.08
+                        burst.append({"do": "key", "key": "Return"})
+                    typed_summary = _summarize_typed_input(type_text, submit=submit)
+                    self.emit_action_toast("Typing input", typed_summary, kind="type", icon="⌨")
+                act_res = self.act(burst, window_scope=window_scope, clients=clients)
 
-        saved_boxes = [{
-            "id": step_id, "x0": lx0, "y0": ly0, "x1": lx1, "y1": ly1,
-            "title": title or step_id, "explanation": "", "color": "#10B981", "show_crosshair": True,
-        }] if box.found else []
+            wall_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            if emit_async_hud and not in_outer:
+                self.set_activity(
+                    phase="done" if box.found else "error",
+                    detail=_sanitize_hud_text(title or target, max_len=72) if box.found else f"Target not found: {_sanitize_hud_text(target, max_len=48)}",
+                    scope=window_scope,
+                    scope_rect=scope_rect,
+                    confidence=round(box.confidence, 3),
+                    latency_ms=int(round(wall_ms)),
+                    ttl_ms=5000,
+                )
 
-        return self.record_frame(
-            step_id=step_id,
-            title=title or f"Click: {target[:42]}",
-            summary=note or f"Localized ({cx},{cy}) conf={box.confidence:.2f} in {box.latency_ms:.0f}ms (pre-ocr {pre_res.latency_ms:.0f}ms, total {wall_ms:.0f}ms)",
-            safe_img=safe_img,
-            audit=audit,
-            boxes=saved_boxes,
-            banner=f"{step_id}: ({cx},{cy}) conf={box.confidence:.2f} {box.latency_ms:.0f}ms [{box.model}]",
-            latency_ms=wall_ms,
-            models=f"{box.model} + {audit.check_model} + {pre_res.engine}",
-            extra={
+            if not record_audit_frame:
+                return {
+                    "id": step_id,
+                    "found": box.found,
+                    "center_px": [cx, cy],
+                    "confidence": round(box.confidence, 3),
+                    "box_ms": round(box.latency_ms, 1),
+                    "pre_redact": pre_res.to_dict(),
+                    "wall_ms": wall_ms,
+                    "paused_s": round(paused_s, 1),
+                    "parked": act_res.get("parked"),
+                    "credential_audit": audit.to_dict(),
+                }
+
+            saved_boxes = [{
+                "id": step_id, "x0": lx0, "y0": ly0, "x1": lx1, "y1": ly1,
+                "title": title or step_id, "explanation": "", "color": "#10B981", "show_crosshair": True,
+            }] if box.found else []
+
+            frame_extra = {
                 "found": box.found,
                 "center_px": [cx, cy],
                 "confidence": round(box.confidence, 3),
@@ -859,13 +2064,61 @@ class OmarchyPilot:
                 "parked": act_res.get("parked"),
                 "paused_s": round(paused_s, 1),
                 "wall_ms": wall_ms,
-            },
-        )
+                "phase": "clicking",
+                "action": action_kind,
+            }
+
+            if self.async_audit and self._audit_queue is not None:
+                self._audit_queue.put((
+                    self.record_frame,
+                    (),
+                    dict(
+                        step_id=step_id,
+                        title=title or f"Click: {target[:42]}",
+                        summary=note or f"Localized ({cx},{cy}) conf={box.confidence:.2f} in {box.latency_ms:.0f}ms (pre-ocr {pre_res.latency_ms:.0f}ms, total {wall_ms:.0f}ms)",
+                        safe_img=safe_img,
+                        audit=audit,
+                        boxes=saved_boxes,
+                        banner=f"{step_id}: ({cx},{cy}) conf={box.confidence:.2f} {box.latency_ms:.0f}ms [{box.model}]",
+                        latency_ms=wall_ms,
+                        models=f"{box.model} + {audit.check_model} + {pre_res.engine}",
+                        extra=frame_extra,
+                    ),
+                ))
+                return {
+                    "id": step_id,
+                    "found": box.found,
+                    "center_px": [cx, cy],
+                    "confidence": round(box.confidence, 3),
+                    "box_ms": round(box.latency_ms, 1),
+                    "pre_redact": pre_res.to_dict(),
+                    "wall_ms": wall_ms,
+                    "paused_s": round(paused_s, 1),
+                    "parked": act_res.get("parked"),
+                    "credential_audit": audit.to_dict(),
+                    "extra": frame_extra,
+                }
+
+            return self.record_frame(
+                step_id=step_id,
+                title=title or f"Click: {target[:42]}",
+                summary=note or f"Localized ({cx},{cy}) conf={box.confidence:.2f} in {box.latency_ms:.0f}ms (pre-ocr {pre_res.latency_ms:.0f}ms, total {wall_ms:.0f}ms)",
+                safe_img=safe_img,
+                audit=audit,
+                boxes=saved_boxes,
+                banner=f"{step_id}: ({cx},{cy}) conf={box.confidence:.2f} {box.latency_ms:.0f}ms [{box.model}]",
+                latency_ms=wall_ms,
+                models=f"{box.model} + {audit.check_model} + {pre_res.engine}",
+                extra=frame_extra,
+            )
+        finally:
+            self._action_depth = max(0, self._action_depth - 1)
 
     def autonomous_run(
         self,
         steps: list[dict[str, Any]],
         *,
+        goal: str | None = None,
         annotate: bool = False,
         box_cutoff: float = 0.50,
         settle_s: float = 0.45,
@@ -879,38 +2132,115 @@ class OmarchyPilot:
         Pure System-1 Autonomous Sprint with optional window/workspace isolation
         and automatic scroll-to-find retries when a target is below the fold!
         """
+        self._ensure_hud_state()
+        self._action_depth += 1
         t_all = time.perf_counter()
         results: list[dict[str, Any]] = []
         aborted_at: str | None = None
         abort_reason: str | None = None
         paused = False
 
-        for i, st in enumerate(steps, start=1):
-            sid = st.get("id") or f"auto_{i}"
-            try:
-                stop = self._autonomous_step(
-                    i, st, sid, results,
-                    annotate=annotate, box_cutoff=box_cutoff, window_scope=window_scope, workspace=workspace,
-                    scroll_if_missing=scroll_if_missing, max_scroll_retries=max_scroll_retries, stop_on_miss=stop_on_miss,
+        step_items: list[dict[str, Any]] = []
+        for idx, st in enumerate(steps, start=1):
+            sid = str(st.get("id") or f"auto_{idx}")
+            act_name = str(st.get("action") or "click")
+            if act_name == "key":
+                lbl = f"Key {st.get('key', '')}".strip()
+            elif act_name == "scroll":
+                lbl = "Scroll page"
+            else:
+                lbl = _sanitize_hud_text(st.get("title") or st.get("target") or sid, max_len=48)
+            step_items.append({"id": sid, "label": lbl, "status": "pending"})
+
+        goal_label = _sanitize_hud_text(goal, max_len=96) if goal else f"Autonomous run ({len(steps)} steps)"
+        try:
+            self.set_activity(
+                phase="locating",
+                detail=f"Starting {len(steps)} step(s)",
+                goal=goal_label,
+                step_index=0,
+                step_total=len(steps),
+                progress=0.0,
+                scope=window_scope,
+                steps=step_items,
+            )
+
+            for i, st in enumerate(steps, start=1):
+                sid = st.get("id") or f"auto_{i}"
+                step_items[i - 1]["status"] = "active"
+                action_name = st.get("action", "click")
+                step_phase = (
+                    "waiting"
+                    if st.get("wait_for")
+                    else ("scrolling" if action_name == "scroll" else ("typing" if action_name == "key" else "locating"))
                 )
-            except PilotPaused as e:
-                # The human took over and did not hand back in time: yield cleanly, keep what was done.
-                aborted_at, abort_reason, paused = sid, str(e), True
-                break
-            if stop:
-                aborted_at, abort_reason = sid, stop
-                break
-            wait_s = float(st.get("wait_s", settle_s))
-            if wait_s > 0 and i < len(steps):
-                time.sleep(wait_s)
+                self.set_activity(
+                    phase=step_phase,
+                    detail=step_items[i - 1]["label"],
+                    step_index=i,
+                    step_total=len(steps),
+                    progress=(i - 1) / max(1, len(steps)),
+                    steps=step_items,
+                )
+                step_t0 = time.perf_counter()
+                try:
+                    stop = self._autonomous_step(
+                        i, st, sid, results,
+                        annotate=annotate, box_cutoff=box_cutoff, window_scope=window_scope, workspace=workspace,
+                        scroll_if_missing=scroll_if_missing, max_scroll_retries=max_scroll_retries, stop_on_miss=stop_on_miss,
+                    )
+                except PilotPaused as e:
+                    # The human took over and did not hand back in time: yield cleanly, keep what was done.
+                    aborted_at, abort_reason, paused = sid, str(e), True
+                    step_items[i - 1]["status"] = "paused"
+                    self.set_activity(
+                        phase="paused",
+                        detail="Paused by human",
+                        step_index=i,
+                        step_total=len(steps),
+                        steps=step_items,
+                        ttl_ms=10000,
+                    )
+                    break
+                if stop:
+                    aborted_at, abort_reason = sid, stop
+                    step_items[i - 1]["status"] = "error"
+                    self.set_activity(
+                        phase="error",
+                        detail=_sanitize_hud_text(stop, max_len=80),
+                        step_index=i,
+                        step_total=len(steps),
+                        steps=step_items,
+                        ttl_ms=10000,
+                    )
+                    break
+                step_items[i - 1]["status"] = "done"
+                step_items[i - 1]["latency_ms"] = int(round((time.perf_counter() - step_t0) * 1000.0))
+                wait_s = float(st.get("wait_s", settle_s))
+                if wait_s > 0 and i < len(steps):
+                    time.sleep(wait_s)
 
-        if not annotate:
-            try:
-                self.clear_live_overlays()
-            except PilotPaused:
-                pass
+            if not annotate:
+                try:
+                    self.clear_live_overlays()
+                except PilotPaused:
+                    pass
 
-        total_ms = round((time.perf_counter() - t_all) * 1000.0, 1)
+            total_ms = round((time.perf_counter() - t_all) * 1000.0, 1)
+            if aborted_at is None:
+                self.set_activity(
+                    phase="done",
+                    detail=f"Completed {len(results)}/{len(steps)} steps in {total_ms:.0f}ms",
+                    step_index=len(steps),
+                    step_total=len(steps),
+                    progress=1.0,
+                    steps=step_items,
+                    latency_ms=int(round(total_ms)),
+                    ttl_ms=5000,
+                )
+        finally:
+            self._action_depth = max(0, self._action_depth - 1)
+
         return {
             "ok": aborted_at is None,
             "paused": paused,
@@ -984,13 +2314,16 @@ class OmarchyPilot:
 
         if action == "key":
             # In a scoped sprint the previous burst handed focus back, so focus the window again first.
+            self.emit_action_toast("Keypress", _sanitize_hud_text(str(st["key"]), max_len=32), kind="key", icon="⌨")
             self._act_waiting([{"do": "key", "key": st["key"]}], window_scope=step_scope, focus=True)
             results.append({"id": sid, "action": "key", "key": st["key"], "ok": True})
             return None
         if action == "scroll":
             dx, dy, clients = scope_center()
+            delta_val = int(st.get("delta", -5))
+            self.emit_action_toast("Scroll", f"delta={delta_val}", kind="scroll", icon="↕")
             self._act_waiting(
-                [{"do": "scroll", "x": int(st.get("x", dx)), "y": int(st.get("y", dy)), "delta": int(st.get("delta", -5))}],
+                [{"do": "scroll", "x": int(st.get("x", dx)), "y": int(st.get("y", dy)), "delta": delta_val}],
                 window_scope=step_scope, clients=clients,
             )
             results.append({"id": sid, "action": "scroll", "ok": True})
@@ -1042,76 +2375,85 @@ class OmarchyPilot:
         Live visual explainer with local pre-redaction, optional window isolation,
         non-overlapping layout, 2.5x magnifier loupe, and automatic TTL fade-out!
         """
-        info = self.remote.call({"op": "info"})
-        _, (ox, oy) = self._resolve_window_region(info.get("clients", []), window_scope)
-        raw_img, safe_img, audit, _, _ = self.capture_safe(step_id, window_scope=window_scope)
-        aplan: AnnotationPlan = plan_annotations(self.api_key, self.planner_key, safe_img, topic)
-        self.total_cost_usd += aplan.cost_usd
+        self._ensure_hud_state()
+        self._action_depth += 1
+        try:
+            self.set_activity(phase="annotating", detail=_sanitize_hud_text(topic, max_len=80), scope=window_scope)
+            info = self.remote.call({"op": "info"})
+            _, (ox, oy) = self._resolve_window_region(info.get("clients", []), window_scope)
+            raw_img, safe_img, audit, _, _ = self.capture_safe(step_id, window_scope=window_scope)
+            aplan: AnnotationPlan = plan_annotations(self.api_key, self.planner_key, safe_img, topic)
+            self.total_cost_usd += aplan.cost_usd
 
-        overlays: list[dict[str, Any]] = []
-        box_ms_sum = 0.0
-        box_model = ""
-        for idx, c in enumerate(aplan.callouts[:4], start=1):
-            box: BoxResult = self.backend.locate_box(raw_img, c["target"], cutoff=0.45)
-            self.total_cost_usd += box.cost_usd
-            box_ms_sum += box.latency_ms
-            box_model = box.model
-            if box.found:
-                lx0, ly0, lx1, ly1 = box.rect_px(raw_img.width, raw_img.height)
-                x0, y0, x1, y1 = lx0 + ox, ly0 + oy, lx1 + ox, ly1 + oy
-                bw, bh = lx1 - lx0, ly1 - ly0
-                is_dark = _box_mean_luminance(safe_img, lx0, ly0, lx1, ly1) < 115.0
-                loupe_path = ""
-                if (bw < 160 or bh < 64) and not audit.flagged:
-                    loupe_name = f"loupe_{step_id}_{idx}.png"
-                    loupe_b64 = _make_loupe_b64(safe_img, lx0, ly0, lx1, ly1, zoom=2.5, size=112)
-                    lr = self.remote.call({
-                        "op": "hud_state",
-                        "frame_name": loupe_name,
-                        "frame_png_b64": loupe_b64,
-                        "state": {
-                            "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-                            "run_id": self.run_id,
-                            "headline": self.hud_headline,
-                            "spotlight": self.live_spotlight,
-                            "expires_at_ms": self.live_expires_at_ms,
-                            "ripple": self.last_ripple,
-                            "monitor": self.remote.monitor,
-                            "credential_alerts": self.credential_alerts,
-                            "overlays": self.live_overlays,
-                            "frames": [],
-                        },
+            overlays: list[dict[str, Any]] = []
+            box_ms_sum = 0.0
+            box_model = ""
+            for idx, c in enumerate(aplan.callouts[:4], start=1):
+                box: BoxResult = self.backend.locate_box(raw_img, c["target"], cutoff=0.45)
+                self.total_cost_usd += box.cost_usd
+                box_ms_sum += box.latency_ms
+                box_model = box.model
+                if box.found:
+                    lx0, ly0, lx1, ly1 = box.rect_px(raw_img.width, raw_img.height)
+                    x0, y0, x1, y1 = lx0 + ox, ly0 + oy, lx1 + ox, ly1 + oy
+                    bw, bh = lx1 - lx0, ly1 - ly0
+                    is_dark = _box_mean_luminance(safe_img, lx0, ly0, lx1, ly1) < 115.0
+                    loupe_path = ""
+                    if (bw < 160 or bh < 64) and not audit.flagged:
+                        loupe_name = f"loupe_{step_id}_{idx}.png"
+                        loupe_b64 = _make_loupe_b64(safe_img, lx0, ly0, lx1, ly1, zoom=2.5, size=112)
+                        lr = self.remote.call({
+                            "op": "hud_state",
+                            "frame_name": loupe_name,
+                            "frame_png_b64": loupe_b64,
+                            "state": self._build_hud_payload(include_frames=False),
+                        })
+                        loupe_path = lr.get("frame_path") or ""
+                    overlays.append({
+                        "id": c.get("id", f"c{idx}"),
+                        "x0": x0, "y0": y0, "x1": x1, "y1": y1,
+                        "title": c.get("title", "Key Point"),
+                        "explanation": c.get("explanation", ""),
+                        "color": c.get("color", "#3B82F6"),
+                        "box_is_dark": is_dark,
+                        "loupe_path": loupe_path,
+                        "confidence": round(box.confidence, 3),
+                        "latency_ms": round(box.latency_ms, 1),
+                        "show_crosshair": False,
                     })
-                    loupe_path = lr.get("frame_path") or ""
-                overlays.append({
-                    "id": c.get("id", f"c{idx}"),
-                    "x0": x0, "y0": y0, "x1": x1, "y1": y1,
-                    "title": c.get("title", "Key Point"),
-                    "explanation": c.get("explanation", ""),
-                    "color": c.get("color", "#3B82F6"),
-                    "box_is_dark": is_dark,
-                    "loupe_path": loupe_path,
-                    "confidence": round(box.confidence, 3),
-                    "latency_ms": round(box.latency_ms, 1),
-                    "show_crosshair": False,
-                })
 
-        self.set_live_overlays(overlays, headline=aplan.headline, spotlight=True, ttl_seconds=ttl_seconds)
-        time.sleep(0.45)
-        _, safe_with_hud, audit2, _, _ = self.capture_safe(f"{step_id}_live")
+            self.set_live_overlays(overlays, headline=aplan.headline, spotlight=True, ttl_seconds=ttl_seconds)
+            time.sleep(0.45)
+            _, safe_with_hud, audit2, _, _ = self.capture_safe(f"{step_id}_live")
 
-        entry = self.record_frame(
-            step_id=step_id,
-            title=aplan.headline,
-            summary=aplan.overview,
-            safe_img=safe_with_hud,
-            audit=audit2 if audit2.flagged else audit,
-            boxes=[],  # Already rendered natively on screen by Quickshell!
-            latency_ms=box_ms_sum,
-            models=f"{aplan.model} + {box_model} + {audit.check_model}",
-            extra={"callouts": overlays, "plan_ms": round(aplan.latency_ms, 1), "box_total_ms": round(box_ms_sum, 1)},
-        )
-        return {"plan": aplan, "overlays": overlays, "frame": entry}
+            self.set_activity(
+                phase="done",
+                detail=f"Annotated {len(overlays)} region(s)",
+                scope=window_scope,
+                latency_ms=int(round(box_ms_sum)),
+                ttl_ms=5000,
+            )
+
+            entry = self.record_frame(
+                step_id=step_id,
+                title=aplan.headline,
+                summary=aplan.overview,
+                safe_img=safe_with_hud,
+                audit=audit2 if audit2.flagged else audit,
+                boxes=[],  # Already rendered natively on screen by Quickshell!
+                latency_ms=box_ms_sum,
+                models=f"{aplan.model} + {box_model} + {audit.check_model}",
+                extra={
+                    "callouts": overlays,
+                    "plan_ms": round(aplan.latency_ms, 1),
+                    "box_total_ms": round(box_ms_sum, 1),
+                    "phase": "annotating",
+                    "action": "annotate",
+                },
+            )
+            return {"plan": aplan, "overlays": overlays, "frame": entry}
+        finally:
+            self._action_depth = max(0, self._action_depth - 1)
 
     def open_companion_panel(self, html_content: str, filename: str = "companion.html"):
         """Write an HTML explainer/comparison panel on omarchy and open it in Hyprland split-screen."""
@@ -1151,13 +2493,17 @@ def build_t3_gallery_html(frames: list[dict[str, Any]], title: str = "Omarchy Pi
     Generate a self-contained interactive HTML gallery compliant with T3 Code's `html_render` rules:
     - Uses :root theme CSS variables
     - No outer page background/border/banner/vh units
-    - Forward/Backward scrubbing buttons + keyboard arrows + thumbnail strip + Credential/VictoriaLogs badges
+    - Interactive Auto-Play/Pause, speed toggle (0.5x / 1x / 2x / 4x), clickable progress bar,
+      keyboard shortcuts (Space, Left/Right, Home/End), live phase/confidence/latency/breadcrumb metadata,
+      and Credential/VictoriaLogs badges
     - References absolute paths to the ALREADY-REDACTED local PNGs (inlined automatically by html_preview/html_render)
     """
     js_frames = []
     for f in frames:
         audit = f.get("credential_audit") or {}
         vlog = f.get("victorialogs") or {}
+        extra = f.get("extra") or {}
+        conf = f.get("confidence") if f.get("confidence") is not None else extra.get("confidence")
         js_frames.append({
             "step": f["step_num"],
             "id": f["id"],
@@ -1172,7 +2518,12 @@ def build_t3_gallery_html(frames: list[dict[str, Any]], title: str = "Omarchy Pi
             "latency_ms": f.get("latency_ms", 0),
             "models": f.get("models", ""),
             "vlog_ok": bool(vlog.get("sent")),
-            "callouts": (f.get("extra") or {}).get("callouts") or [],
+            "callouts": extra.get("callouts") or [],
+            "phase": str(f.get("phase") or extra.get("phase") or ""),
+            "action": str(f.get("action") or extra.get("action") or ""),
+            "confidence": float(conf) if conf is not None else None,
+            "goal": str(f.get("goal") or extra.get("goal") or ""),
+            "breadcrumbs": list(f.get("breadcrumbs") or extra.get("breadcrumbs") or []),
         })
 
     data_json = json.dumps(js_frames)
@@ -1183,29 +2534,72 @@ def build_t3_gallery_html(frames: list[dict[str, Any]], title: str = "Omarchy Pi
 <head>
 <meta charset="utf-8" />
 <style>
+  :root {{
+    --gallery-card: var(--card, #191d28);
+    --gallery-stage: var(--card, #141822);
+    --gallery-secondary: var(--secondary, #252c3d);
+    --gallery-border: var(--border, #2e364a);
+    --gallery-fg: var(--foreground, #eef1f8);
+    --gallery-muted: var(--muted-foreground, #9aa5c2);
+    --gallery-primary: var(--primary, #58a6ff);
+    --gallery-accent: var(--accent, #2e3b55);
+    --gallery-radius: var(--radius, 10px);
+  }}
   * {{ box-sizing: border-box; }}
   body {{
     margin: 0; padding: 0;
     font-family: var(--font-sans, system-ui, sans-serif);
-    color: var(--foreground, #eef1f8);
+    color: var(--gallery-fg);
   }}
-  .wrap {{ display: flex; flex-direction: column; gap: 12px; width: 100%; }}
+  .wrap {{ display: flex; flex-direction: column; gap: 10px; width: 100%; }}
   .topbar {{
     display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
-    background: var(--card, #191d28); border: 1px solid var(--border, #2e364a);
-    border-radius: var(--radius, 10px); padding: 12px 16px;
+    background: var(--gallery-card); border: 1px solid var(--gallery-border);
+    border-radius: var(--gallery-radius); padding: 12px 16px;
   }}
   .title-block {{ display: flex; flex-direction: column; gap: 2px; min-width: 0; }}
   .title {{ font-size: 14px; font-weight: 700; }}
-  .sub {{ font-size: 12px; color: var(--muted-foreground, #9aa5c2); }}
-  .controls {{ display: flex; align-items: center; gap: 8px; }}
+  .sub {{ font-size: 12px; color: var(--gallery-muted); }}
+  .controls {{ display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }}
   .btn {{
-    background: var(--secondary, #252c3d); color: var(--foreground, #eef1f8);
-    border: 1px solid var(--border, #343d55); border-radius: 8px;
-    padding: 6px 12px; font-size: 12px; font-weight: 600; cursor: pointer;
+    background: var(--gallery-secondary); color: var(--gallery-fg);
+    border: 1px solid var(--gallery-border); border-radius: 8px;
+    padding: 6px 11px; font-size: 12px; font-weight: 600; cursor: pointer;
   }}
-  .btn:hover {{ background: var(--accent, #2e3b55); }}
+  .btn:hover {{ background: var(--gallery-accent); }}
   .btn:disabled {{ opacity: 0.4; cursor: default; }}
+  .btn.active {{ border-color: var(--gallery-primary); color: #79c0ff; }}
+  .speed-group {{
+    display: inline-flex; align-items: center; border: 1px solid var(--gallery-border);
+    border-radius: 8px; overflow: hidden; background: var(--gallery-secondary);
+  }}
+  .speed-btn {{
+    background: transparent; color: var(--gallery-muted); border: 0;
+    padding: 6px 8px; font-size: 11px; font-weight: 700; cursor: pointer;
+    font-family: var(--font-mono, monospace);
+  }}
+  .speed-btn:hover {{ color: var(--gallery-fg); background: var(--gallery-accent); }}
+  .speed-btn.active {{ background: rgba(88,166,255,0.2); color: #79c0ff; }}
+  .progress-wrap {{
+    width: 100%; height: 8px; background: var(--gallery-secondary);
+    border: 1px solid var(--gallery-border); border-radius: 999px;
+    overflow: hidden; cursor: pointer; position: relative;
+  }}
+  .progress-fill {{
+    height: 100%; width: 0%; background: var(--gallery-primary);
+    transition: width 140ms ease;
+  }}
+  .meta-strip {{
+    display: none; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    background: var(--gallery-card); border: 1px solid var(--gallery-border);
+    border-radius: var(--gallery-radius); padding: 8px 14px; font-size: 12px;
+  }}
+  .meta-strip.visible {{ display: flex; }}
+  .goal-text {{ font-weight: 600; color: var(--gallery-fg); }}
+  .crumbs {{
+    font-family: var(--font-mono, monospace); font-size: 11px; color: var(--gallery-muted);
+    display: flex; align-items: center; gap: 4px; flex-wrap: wrap;
+  }}
   .pill {{
     font-family: var(--font-mono, monospace); font-size: 11px; font-weight: 700;
     padding: 4px 9px; border-radius: 999px; border: 1px solid transparent;
@@ -1213,26 +2607,28 @@ def build_t3_gallery_html(frames: list[dict[str, Any]], title: str = "Omarchy Pi
   .pill-safe {{ background: rgba(63,185,80,0.16); color: #56d364; border-color: rgba(63,185,80,0.4); }}
   .pill-danger {{ background: rgba(248,81,73,0.18); color: #ff7b72; border-color: rgba(248,81,73,0.5); }}
   .pill-info {{ background: rgba(88,166,255,0.15); color: #79c0ff; border-color: rgba(88,166,255,0.35); }}
+  .pill-phase {{ background: rgba(139,92,246,0.18); color: #c4b5fd; border-color: rgba(139,92,246,0.4); }}
+  .pill-metric {{ background: rgba(245,158,11,0.14); color: #fcd34d; border-color: rgba(245,158,11,0.35); }}
   .stage {{
-    background: var(--card, #141822); border: 1px solid var(--border, #2e364a);
-    border-radius: var(--radius, 10px); overflow: hidden;
+    background: var(--gallery-stage); border: 1px solid var(--gallery-border);
+    border-radius: var(--gallery-radius); overflow: hidden;
   }}
   .stage img {{
     display: block; width: 100%; height: auto; background: #0c0f16;
   }}
   .meta {{
     padding: 14px 16px; display: flex; flex-direction: column; gap: 8px;
-    border-top: 1px solid var(--border, #2e364a);
+    border-top: 1px solid var(--gallery-border);
   }}
   .meta-head {{ display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }}
   .step-title {{ font-size: 14px; font-weight: 700; }}
   .badges {{ display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }}
-  .summary {{ font-size: 13px; line-height: 1.45; color: var(--foreground, #dce3f2); }}
-  .tech {{ font-family: var(--font-mono, monospace); font-size: 11px; color: var(--muted-foreground, #8e9ab8); }}
+  .summary {{ font-size: 13px; line-height: 1.45; color: var(--gallery-fg); }}
+  .tech {{ font-family: var(--font-mono, monospace); font-size: 11px; color: var(--gallery-muted); }}
   .callouts {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px; margin-top: 4px; }}
   .callout-card {{
-    padding: 8px 10px; border-radius: 8px; background: var(--secondary, #1d2333);
-    border-left: 3px solid var(--primary, #58a6ff); font-size: 12px;
+    padding: 8px 10px; border-radius: 8px; background: var(--gallery-secondary);
+    border-left: 3px solid var(--gallery-primary); font-size: 12px;
   }}
   .callout-card b {{ display: block; margin-bottom: 2px; }}
   .thumbs {{
@@ -1240,10 +2636,10 @@ def build_t3_gallery_html(frames: list[dict[str, Any]], title: str = "Omarchy Pi
   }}
   .thumb {{
     flex: 0 0 118px; border-radius: 8px; overflow: hidden; cursor: pointer;
-    border: 2px solid var(--border, #2e364a); background: var(--card, #191d28);
+    border: 2px solid var(--gallery-border); background: var(--gallery-card);
     padding: 0; text-align: left; color: inherit;
   }}
-  .thumb.active {{ border-color: var(--primary, #58a6ff); }}
+  .thumb.active {{ border-color: var(--gallery-primary); }}
   .thumb.danger {{ border-color: #f85149; }}
   .thumb img {{ display: block; width: 100%; height: 66px; object-fit: cover; }}
   .thumb-cap {{
@@ -1261,9 +2657,25 @@ def build_t3_gallery_html(frames: list[dict[str, Any]], title: str = "Omarchy Pi
     </div>
     <div class="controls">
       <button class="btn" id="prevBtn">&#9664; Back</button>
+      <button class="btn" id="playBtn">&#9654; Play</button>
       <button class="btn" id="nextBtn">Next &#9654;</button>
       <button class="btn" id="latestBtn">Latest</button>
+      <div class="speed-group" id="speedToggle" role="group" aria-label="Replay speed">
+        <button class="speed-btn" data-speed="0.5">0.5x</button>
+        <button class="speed-btn active" data-speed="1">1x</button>
+        <button class="speed-btn" data-speed="2">2x</button>
+        <button class="speed-btn" data-speed="4">4x</button>
+      </div>
     </div>
+  </div>
+
+  <div class="progress-wrap" id="progressBar" title="Click to jump to step">
+    <div class="progress-fill" id="progressFill"></div>
+  </div>
+
+  <div class="meta-strip" id="metaStrip">
+    <div class="goal-text" id="goalText"></div>
+    <div class="crumbs" id="breadcrumbsText"></div>
   </div>
 
   <div class="stage">
@@ -1284,31 +2696,103 @@ def build_t3_gallery_html(frames: list[dict[str, Any]], title: str = "Omarchy Pi
 <script>
 const FRAMES = {data_json};
 let idx = 0;
+let playing = false;
+let speed = 1;
+let playTimer = null;
+
+function esc(s) {{
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}}
+
+function addPill(container, cls, text) {{
+  const el = document.createElement('span');
+  el.className = 'pill ' + cls;
+  el.textContent = text;
+  container.appendChild(el);
+}}
+
+function stopPlay() {{
+  playing = false;
+  if (playTimer) {{
+    clearInterval(playTimer);
+    playTimer = null;
+  }}
+  const pb = document.getElementById('playBtn');
+  pb.textContent = '▶ Play';
+  pb.classList.remove('active');
+}}
+
+function startPlay() {{
+  if (FRAMES.length <= 1) return;
+  if (idx >= FRAMES.length - 1) idx = 0;
+  playing = true;
+  if (playTimer) clearInterval(playTimer);
+  const pb = document.getElementById('playBtn');
+  pb.textContent = '⏸ Pause';
+  pb.classList.add('active');
+  render();
+  const intervalMs = Math.max(180, Math.round(1200 / speed));
+  playTimer = setInterval(() => {{
+    if (idx < FRAMES.length - 1) {{
+      idx++;
+      render();
+    }} else {{
+      stopPlay();
+    }}
+  }}, intervalMs);
+}}
+
+function togglePlay() {{
+  if (playing) stopPlay();
+  else startPlay();
+}}
 
 function render() {{
-  if (!FRAMES.length) return;
+  if (!FRAMES.length) {{
+    document.getElementById('counter').textContent = 'No frames recorded';
+    return;
+  }}
   const f = FRAMES[idx];
   document.getElementById('counter').textContent = `Step ${{idx + 1}} of ${{FRAMES.length}} · ${{f.ts}}`;
   document.getElementById('mainImg').src = f.src;
   document.getElementById('stepTitle').textContent = `#${{f.step}} — ${{f.title}}`;
   document.getElementById('stepSummary').textContent = f.summary;
 
+  const pct = FRAMES.length > 0 ? Math.round(((idx + 1) / FRAMES.length) * 100) : 0;
+  document.getElementById('progressFill').style.width = `${{pct}}%`;
+
+  const strip = document.getElementById('metaStrip');
+  const goalEl = document.getElementById('goalText');
+  const crumbsEl = document.getElementById('breadcrumbsText');
+  const hasGoal = Boolean(f.goal);
+  const crumbs = Array.isArray(f.breadcrumbs) ? f.breadcrumbs : [];
+  if (hasGoal || crumbs.length) {{
+    strip.classList.add('visible');
+    goalEl.textContent = hasGoal ? `Goal: ${{f.goal}}` : '';
+    crumbsEl.textContent = crumbs.length ? crumbs.join(' › ') : '';
+  }} else {{
+    strip.classList.remove('visible');
+    goalEl.textContent = '';
+    crumbsEl.textContent = '';
+  }}
+
   const badges = document.getElementById('badges');
   badges.innerHTML = '';
-  const sec = document.createElement('span');
-  if (f.flagged) {{
-    sec.className = 'pill pill-danger';
-    sec.textContent = 'REDACTED · ROTATE CREDENTIAL';
-  }} else {{
-    sec.className = 'pill pill-safe';
-    sec.textContent = `SAFE (p=${{f.p_yes.toFixed(2)}})`;
-  }}
-  badges.appendChild(sec);
+  if (f.phase) addPill(badges, 'pill-phase', f.phase);
+  if (f.action) addPill(badges, 'pill-info', f.action);
+  if (typeof f.confidence === 'number') addPill(badges, 'pill-metric', `conf=${{f.confidence.toFixed(2)}}`);
+  if (Number(f.latency_ms || 0) > 0) addPill(badges, 'pill-metric', `${{Math.round(Number(f.latency_ms))}} ms`);
 
-  const vl = document.createElement('span');
-  vl.className = 'pill pill-info';
-  vl.textContent = f.vlog_ok ? 'VictoriaLogs ✓' : 'VictoriaLogs';
-  badges.appendChild(vl);
+  if (f.flagged) {{
+    addPill(badges, 'pill-danger', 'REDACTED · ROTATE CREDENTIAL');
+  }} else {{
+    addPill(badges, 'pill-safe', `SAFE (p=${{Number(f.p_yes || 0).toFixed(2)}})`);
+  }}
+  addPill(badges, 'pill-info', f.vlog_ok ? 'VictoriaLogs ✓' : 'VictoriaLogs');
 
   const cWrap = document.getElementById('callouts');
   cWrap.innerHTML = '';
@@ -1316,7 +2800,12 @@ function render() {{
     const div = document.createElement('div');
     div.className = 'callout-card';
     div.style.borderLeftColor = c.color || '#58a6ff';
-    div.innerHTML = `<b>${{c.title}}</b><span>${{c.explanation}}</span>`;
+    const b = document.createElement('b');
+    b.textContent = c.title || '';
+    const sp = document.createElement('span');
+    sp.textContent = c.explanation || '';
+    div.appendChild(b);
+    div.appendChild(sp);
     cWrap.appendChild(div);
   }}
 
@@ -1336,18 +2825,41 @@ function buildThumbs() {{
   FRAMES.forEach((f, i) => {{
     const btn = document.createElement('button');
     btn.className = 'thumb' + (f.flagged ? ' danger' : '');
-    btn.innerHTML = `<img src="${{f.src}}" /><div class="thumb-cap">${{i + 1}}. ${{f.title}}</div>`;
-    btn.onclick = () => {{ idx = i; render(); }};
+    btn.innerHTML = `<img src="${{esc(f.src)}}" /><div class="thumb-cap">${{i + 1}}. ${{esc(f.title)}}</div>`;
+    btn.onclick = () => {{ stopPlay(); idx = i; render(); }};
     container.appendChild(btn);
   }});
 }}
 
-document.getElementById('prevBtn').onclick = () => {{ if (idx > 0) {{ idx--; render(); }} }};
-document.getElementById('nextBtn').onclick = () => {{ if (idx < FRAMES.length - 1) {{ idx++; render(); }} }};
-document.getElementById('latestBtn').onclick = () => {{ idx = FRAMES.length - 1; render(); }};
+document.getElementById('prevBtn').onclick = () => {{ stopPlay(); if (idx > 0) {{ idx--; render(); }} }};
+document.getElementById('nextBtn').onclick = () => {{ stopPlay(); if (idx < FRAMES.length - 1) {{ idx++; render(); }} }};
+document.getElementById('latestBtn').onclick = () => {{ stopPlay(); if (FRAMES.length) {{ idx = FRAMES.length - 1; render(); }} }};
+document.getElementById('playBtn').onclick = togglePlay;
+
+document.querySelectorAll('.speed-btn').forEach((btn) => {{
+  btn.onclick = () => {{
+    speed = Number(btn.dataset.speed || 1);
+    document.querySelectorAll('.speed-btn').forEach((b) => b.classList.toggle('active', b === btn));
+    if (playing) startPlay();
+  }};
+}});
+
+document.getElementById('progressBar').onclick = (e) => {{
+  if (!FRAMES.length) return;
+  const rect = e.currentTarget.getBoundingClientRect();
+  const ratio = Math.max(0, Math.min(0.9999, (e.clientX - rect.left) / Math.max(1, rect.width)));
+  stopPlay();
+  idx = Math.floor(ratio * FRAMES.length);
+  render();
+}};
+
 window.addEventListener('keydown', (e) => {{
-  if (e.key === 'ArrowLeft' && idx > 0) {{ idx--; render(); }}
-  if (e.key === 'ArrowRight' && idx < FRAMES.length - 1) {{ idx++; render(); }}
+  if (e.target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName)) return;
+  if (e.code === 'Space' || e.key === ' ') {{ e.preventDefault(); togglePlay(); }}
+  else if (e.key === 'ArrowLeft' && idx > 0) {{ stopPlay(); idx--; render(); }}
+  else if (e.key === 'ArrowRight' && idx < FRAMES.length - 1) {{ stopPlay(); idx++; render(); }}
+  else if (e.key === 'Home' && FRAMES.length) {{ stopPlay(); idx = 0; render(); }}
+  else if (e.key === 'End' && FRAMES.length) {{ stopPlay(); idx = FRAMES.length - 1; render(); }}
 }});
 
 buildThumbs();

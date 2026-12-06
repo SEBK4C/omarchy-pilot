@@ -10,11 +10,14 @@ Design principles:
 from __future__ import annotations
 
 import base64
+import http.client
 import io
 import json
 import os
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import Any
@@ -63,26 +66,96 @@ class NoulResult:
     raw: dict[str, Any]
 
 
-def _post_json(url: str, api_key: str, payload: dict[str, Any], timeout: int = 30) -> tuple[dict[str, Any], float]:
-    t0 = time.perf_counter()
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "HTTP-Referer": "https://omarchy.local/d1-control",
-            "X-Title": "omarchy-d1-control",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            body = json.loads(r.read().decode("utf-8"))
-            return body, (time.perf_counter() - t0) * 1000.0
-    except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"HTTP {e.code} from {url}: {err_body}") from e
+_TLS_LOCAL = threading.local()
+_TRANSIENT_HTTP = frozenset({429, 502, 503, 504})
+
+
+def _get_conn(scheme: str, host: str, port: int | None, timeout: int) -> http.client.HTTPConnection:
+    pool: dict[tuple[str, str, int | None], http.client.HTTPConnection] = getattr(_TLS_LOCAL, "conns", None)
+    if pool is None:
+        pool = {}
+        _TLS_LOCAL.conns = pool
+    key = (scheme, host, port)
+    conn = pool.get(key)
+    if conn is None:
+        if scheme == "https":
+            conn = http.client.HTTPSConnection(host, port=port, timeout=timeout)
+        else:
+            conn = http.client.HTTPConnection(host, port=port, timeout=timeout)
+        pool[key] = conn
+    return conn
+
+
+def _drop_conn(scheme: str, host: str, port: int | None) -> None:
+    pool = getattr(_TLS_LOCAL, "conns", None)
+    if not pool:
+        return
+    conn = pool.pop((scheme, host, port), None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _post_json(
+    url: str,
+    api_key: str,
+    payload: dict[str, Any],
+    timeout: int = 30,
+    max_retries: int = 2,
+) -> tuple[dict[str, Any], float]:
+    """POST JSON with thread-local HTTP/1.1 keep-alive and bounded transient retry (same backend only)."""
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme or "https"
+    host = parsed.hostname or ""
+    port = parsed.port
+    path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+    body_bytes = json.dumps(payload).encode("utf-8")
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "Connection": "keep-alive",
+        "HTTP-Referer": "https://omarchy.local/d1-control",
+        "X-Title": "omarchy-d1-control",
+    }
+
+    last_err: Exception | None = None
+    for attempt in range(max_retries + 1):
+        t0 = time.perf_counter()
+        conn = _get_conn(scheme, host, port, timeout)
+        try:
+            conn.request("POST", path, body=body_bytes, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            ms = (time.perf_counter() - t0) * 1000.0
+            if resp.status == 200:
+                return json.loads(raw.decode("utf-8")), ms
+            err_body = raw.decode("utf-8", errors="replace")
+            if resp.status in _TRANSIENT_HTTP and attempt < max_retries:
+                _drop_conn(scheme, host, port)
+                time.sleep(0.15 * (attempt + 1))
+                last_err = RuntimeError(f"HTTP {resp.status} from {url}: {err_body}")
+                continue
+            raise RuntimeError(f"HTTP {resp.status} from {url}: {err_body}")
+        except (
+            http.client.RemoteDisconnected,
+            http.client.BadStatusLine,
+            http.client.CannotSendRequest,
+            http.client.ResponseNotReady,
+            ConnectionResetError,
+            BrokenPipeError,
+            TimeoutError,
+            OSError,
+        ) as e:
+            _drop_conn(scheme, host, port)
+            last_err = e
+            if attempt < max_retries:
+                time.sleep(0.10 * (attempt + 1))
+                continue
+            raise RuntimeError(f"Request to {url} failed after {attempt + 1} attempts: {e}") from e
+    assert last_err is not None
+    raise last_err
 
 
 def encode_image_jpeg(img: Image.Image, max_width: int = 1280, quality: int = 85) -> tuple[str, str]:
@@ -131,8 +204,18 @@ class OpenRouterHybridBackend:
         self.box_model = box_model
         self.verify_model = verify_model
 
-    def locate_box(self, img: Image.Image, target_desc: str, cutoff: float = 0.65) -> BoxResult:
-        _, data_url = encode_image_jpeg(img, max_width=1280, quality=88)
+    def locate_box(
+        self,
+        img: Image.Image,
+        target_desc: str,
+        cutoff: float = 0.65,
+        *,
+        preencoded_data_url: str | None = None,
+    ) -> BoxResult:
+        if preencoded_data_url:
+            data_url = preencoded_data_url
+        else:
+            _, data_url = encode_image_jpeg(img, max_width=1280, quality=88)
         payload = {
             "model": self.box_model,
             "state": [{"type": "image_url", "image_url": {"url": data_url}}],
@@ -171,8 +254,13 @@ class OpenRouterHybridBackend:
         true_desc: str,
         false_desc: str,
         cutoff: float = 0.75,
+        *,
+        preencoded_data_url: str | None = None,
     ) -> NoulResult:
-        _, data_url = encode_image_jpeg(img, max_width=1024, quality=80)
+        if preencoded_data_url:
+            data_url = preencoded_data_url
+        else:
+            _, data_url = encode_image_jpeg(img, max_width=1024, quality=80)
         payload = {
             "model": self.verify_model,
             "state": [{"type": "image_url", "image_url": {"url": data_url}}],
@@ -341,8 +429,13 @@ class OpenRouterLiquidGridBackend:
         true_desc: str,
         false_desc: str,
         cutoff: float = 0.75,
+        *,
+        preencoded_data_url: str | None = None,
     ) -> NoulResult:
-        _, data_url = encode_image_jpeg(img, max_width=1024, quality=80)
+        if preencoded_data_url:
+            data_url = preencoded_data_url
+        else:
+            _, data_url = encode_image_jpeg(img, max_width=1024, quality=80)
         payload = {
             "model": self.model,
             "state": [{"type": "image_url", "image_url": {"url": data_url}}],
@@ -374,8 +467,18 @@ class LiquidDirectBackend:
         self.api_key = api_key
         self.model = model
 
-    def locate_box(self, img: Image.Image, target_desc: str, cutoff: float = 0.65) -> BoxResult:
-        _, data_url = encode_image_jpeg(img, max_width=1280, quality=88)
+    def locate_box(
+        self,
+        img: Image.Image,
+        target_desc: str,
+        cutoff: float = 0.65,
+        *,
+        preencoded_data_url: str | None = None,
+    ) -> BoxResult:
+        if preencoded_data_url:
+            data_url = preencoded_data_url
+        else:
+            _, data_url = encode_image_jpeg(img, max_width=1280, quality=88)
         payload = {
             "model": self.model,
             "state": "Inspect this desktop screenshot and locate the requested UI element.",
@@ -412,8 +515,13 @@ class LiquidDirectBackend:
         true_desc: str,
         false_desc: str,
         cutoff: float = 0.75,
+        *,
+        preencoded_data_url: str | None = None,
     ) -> NoulResult:
-        _, data_url = encode_image_jpeg(img, max_width=1024, quality=80)
+        if preencoded_data_url:
+            data_url = preencoded_data_url
+        else:
+            _, data_url = encode_image_jpeg(img, max_width=1024, quality=80)
         payload = {
             "model": self.model,
             "state": "Inspect this desktop screenshot.",
